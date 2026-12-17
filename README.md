@@ -1,14 +1,18 @@
-# StreamWindows for Equicord
+# StreamWindows for Vencord and Equicord
 
 Open Discord screen shares and cameras in separate windows, tile them across displays and save layouts for your next call.
 
-This repository distributes the **unofficial user plugin** for Equicord’s **UserPluginInstaller**. It follows [stable StreamWindows releases](https://github.com/FrostByte404/StreamWindows/releases/latest).
+This is the **unofficial user plugin** for Discord desktop. Both clients use the same repository and [stable StreamWindows releases](https://github.com/FrostByte404/StreamWindows/releases/latest). Choose one installation method. Avoid adding a second copy if StreamWindows is already installed.
 
-**Using a regular build of Equicord or Vencord?** Use the [Windows or Mac installer](https://github.com/FrostByte404/StreamWindows#download) instead. Use one installation method at a time. If you already have StreamWindows, avoid installing a second copy.
+| Your setup | Install method |
+| --- | --- |
+| Regular Vencord or Equicord | [Windows or Mac installer](https://github.com/FrostByte404/StreamWindows#download) |
+| Vencord built from source | [Clone the plugin directly](#vencord-from-source) or use [nin0’s optional installer](#install-with-userplugininstaller) if you already have it |
+| Equicord development build | [Use the bundled UserPluginInstaller](#install-with-userplugininstaller) |
 
 ## Install with UserPluginInstaller
 
-You need an [Equicord development build](https://docs.equicord.org/installing/custom-plugin/#installing-plugins-via-userplugininstaller) on Discord desktop with Git and pnpm available. The standalone StreamWindows installer builds the regular client.
+You need Git and pnpm. [Equicord development builds](https://docs.equicord.org/installing/custom-plugin/#installing-plugins-via-userplugininstaller) include the installer. On Vencord, [nin0’s UserpluginInstaller](https://git.nin0.dev/userplugins/userplugininstaller) is a separate community plugin. If it is missing, use the direct instructions below.
 
 1. In **Settings → Plugins**, enable **UserPluginInstaller**.
 2. Open **Settings → UserPlugins**. Paste this URL into **Install Plugin**.
@@ -18,11 +22,29 @@ You need an [Equicord development build](https://docs.equicord.org/installing/cu
    ```
 
 3. Select **Install**. Review the repository and the native code warning before confirming. The [Electron helper](native.ts) identifies stream popouts, lists displays, moves windows and controls fullscreen.
-4. Let Equicord rebuild, then fully restart Discord and enable **StreamWindows**. Move over a watched video and click the split-window button. The default shortcut is **Ctrl + Alt + M** on Windows or **Control + Command + M** on Mac.
+4. Let your client rebuild, then fully restart Discord and enable **StreamWindows**. Move over a watched video and click the split-window button. The default shortcut is **Ctrl + Alt + M** on Windows or **Control + Command + M** on Mac.
+
+## Vencord from source
+
+Follow [Vencord’s custom plugin prerequisites](https://docs.vencord.dev/installing/custom-plugins/) first. From the root of your existing Vencord source checkout, run
+
+```sh
+git clone https://github.com/FrostByte404/StreamWindows-Plugin src/userplugins/StreamWindows-Plugin
+pnpm build
+```
+
+Fully quit and reopen Discord to load the native helper. Enable **StreamWindows** under **Settings → Plugins**. This method works without an additional plugin manager.
 
 ## Updates and support
 
-Use the **UserPlugins** tab to review and apply updates. Restart Discord afterwards. The [sync workflow](https://github.com/FrostByte404/StreamWindows-Plugin/actions/workflows/sync.yml) checks the latest stable release hourly. It verifies the source manifest and builds the plugin with Equicord before publishing changes here. [Source revision](.github/release.json) · [Tagged versions](https://github.com/FrostByte404/StreamWindows-Plugin/tags)
+If you installed through **UserPlugins**, use that tab to review and apply updates. For a direct Vencord clone, run these commands from the same Vencord source folder.
+
+```sh
+git -C src/userplugins/StreamWindows-Plugin pull --ff-only
+pnpm build
+```
+
+Restart Discord after updating. The [sync workflow](https://github.com/FrostByte404/StreamWindows-Plugin/actions/workflows/sync.yml) checks the latest stable release hourly. It verifies the source manifest and builds the plugin with both Vencord and Equicord before publishing changes here. [Source revision](.github/release.json) · [Tagged versions](https://github.com/FrostByte404/StreamWindows-Plugin/tags)
 
 [Stream Manager guide](https://github.com/FrostByte404/StreamWindows/blob/main/docs/manager.md) · [Report a problem to StreamWindows](https://github.com/FrostByte404/StreamWindows/issues) · [Main project and AI disclosure](https://github.com/FrostByte404/StreamWindows)
 
