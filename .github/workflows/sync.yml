@@ -1,0 +1,96 @@
+name: Sync stable StreamWindows
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+concurrency:
+  group: stable-streamwindows
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'FrostByte404/StreamWindows-Plugin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      changed: ${{ steps.sync.outputs.changed }}
+      candidate: ${{ steps.sync.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test .github/sync.test.mjs
+      - name: Stage exact plugin files from the latest stable tag
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export RELEASE
+          RELEASE=$(gh api repos/FrostByte404/StreamWindows/releases/latest --jq '{tag_name, draft, prerelease, published_at}')
+          node .github/sync.mjs
+      - name: Build the candidate as an Equicord development user plugin
+        if: steps.sync.outputs.changed == 'true' || github.event_name != 'schedule'
+        run: |
+          set -euo pipefail
+          if ! git diff --cached --quiet; then
+            git -c user.name=CI -c user.email=ci@example.invalid commit -m "Local build candidate"
+          fi
+          client="$RUNNER_TEMP/Equicord"
+          git clone --depth 1 --branch main https://github.com/Equicord/Equicord.git "$client"
+          git -C "$client" rev-parse HEAD
+          plugin="$client/src/userplugins/StreamWindows-Plugin"
+          git clone --no-local --branch main . "$plugin"
+          git -C "$plugin" remote set-url origin https://github.com/FrostByte404/StreamWindows-Plugin
+          (
+            cd "$client"
+            manager=$(node -p "require('./package.json').packageManager")
+            [[ "$manager" =~ ^pnpm@[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            npm install --global --no-fund --no-audit "$manager"
+            pnpm install --frozen-lockfile
+            pnpm build --dev
+          )
+          node .github/check-install.mjs "$client"
+  publish:
+    needs: check
+    if: needs.check.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Recheck the release without executing the plugin or client
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export RELEASE
+          RELEASE=$(gh api repos/FrostByte404/StreamWindows/releases/latest --jq '{tag_name, draft, prerelease, published_at}')
+          node .github/sync.mjs
+      - name: Publish only the tested tree and tag together
+        env:
+          TESTED: ${{ needs.check.outputs.candidate }}
+          TAG: ${{ steps.sync.outputs.tag }}
+          SOURCE: ${{ steps.sync.outputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$(git write-tree)" == "$TESTED" ]]
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Sync StreamWindows $TAG" -m "Source: https://github.com/FrostByte404/StreamWindows/commit/$SOURCE"
+          git tag "$TAG"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
