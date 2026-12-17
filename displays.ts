@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { trace } from "./diagnostics";
+import { type Area, constrain, correctedSize, displayFor, focusAreas, sameArea, scaleArea, type Slot, slotOwner, snapArea, type Tile, valid } from "./layout";
+import { generation, profile } from "./profiles";
+import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
+import { watched } from "./video";
+import { bar, bounds, desktop, type DesktopWindow, getWindow, isPinned, liveDocument, returning, setPin, titleVisible, tracked, workArea } from "./windowState";
+
+const displayIds = new WeakMap<Area, number>();
+export const nativeWindows = new WeakMap<Window, DesktopWindow>();
+export const nativeOwned = new WeakSet<Window>();
+export const transitioning = new WeakSet<Window>();
+export const domOwned = new WeakMap<Window, Element>();
+export let desktopAreas: Area[] | undefined;
+let scan = 0, nextScan = 0;
+export function fullScreen(w: Window) {
+    return !!liveDocument(w)?.fullscreenElement || !!nativeWindows.get(w)?.full;
+}
+export function activeDisplayList() {
+    return !!desktopAreas || !!displays?.screens.length;
+}
+let scanning: { serial: number; session: number; entries: typeof tracked; promise: Promise<boolean>; } | undefined;
+export function scanDesktop(force = false) {
+    if (scanning && scanning.serial === scan && scanning.session === generation
+        && scanning.entries.size === tracked.size && [...tracked].every(([key, entry]) => scanning!.entries.get(key) === entry))
+        return scanning.promise;
+    const api = desktop();
+    if (!api || !enabled || (!force && Date.now() < nextScan)) return Promise.resolve(false);
+    nextScan = Date.now() + 1000;
+    const serial = ++scan, session = generation;
+    const entries = new Map(tracked);
+    const promise = readDesktop(api, serial, session, entries).finally(() => {
+        if (scanning?.serial === serial) scanning = undefined;
+    });
+    scanning = { serial, session, entries, promise };
+    return promise;
+}
+async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial: number, session: number, entries: typeof tracked) {
+    try {
+        const result = await api.snapshot([...entries.keys()]);
+        if (serial !== scan || session !== generation || !enabled) return false;
+        const areas = result.displays.filter(valid);
+        if (!areas.length) throw Error("Empty desktop");
+        const previous = desktopAreas;
+        let changed = !previous || areas.length !== previous.length ||
+            areas.some((a, i) => a.id !== displayIds.get(previous[i]) || !sameArea(a, previous[i]));
+        if (changed) {
+            desktopAreas = areas.map(({ id, left, top, width, height }) => {
+                const area = { left, top, width, height };
+                displayIds.set(area, id);
+                return area;
+            });
+            displays = undefined;
+        }
+        const states = new Map(result.windows.map(state => [state.key, state]));
+        for (const [key, entry] of entries) {
+            const { w } = entry;
+            if (tracked.get(key) !== entry || transitioning.has(w)) continue;
+            const before = nativeWindows.get(w), after = states.get(key);
+            if (before?.full !== after?.full) changed = true;
+            if (after) nativeWindows.set(w, { ...after });
+            else nativeWindows.delete(w);
+            if (!after?.full || before?.id !== after.id) nativeOwned.delete(w);
+            if (after?.full && expanded.has(w)) restoreWindow(w, false);
+        }
+        if (changed) { updateDisplays(); invalidate(); }
+        resetPulse();
+        return true;
+    } catch {
+        if (serial === scan && session === generation && enabled) {
+            desktopAreas = undefined;
+            trace("Desktop window access unavailable");
+            invalidate();
+        }
+        return false;
+    }
+}
+async function desktopMove(w: Window, id: number, current: () => boolean) {
+    const api = desktop();
+    if (!api) return false;
+    if (!nativeWindows.has(w)) await scanDesktop(true);
+    const target = nativeWindows.get(w);
+    if (!target || !current() || !movable(w)) return false;
+    try {
+        if (!await api.move(target.key, target.id, id)) return false;
+        if (current()) {
+            const actual = bounds(w);
+            placements.set(w, actual);
+            positions.set(w, { last: actual, settleUntil: Date.now() + 600 });
+            displaced.delete(w);
+            pendingSizes.delete(w);
+            feedback("Moved stream to the selected display.");
+        }
+        return true;
+    } catch { return false; }
+}
+
+type ExtendedWindow = Window & { getScreenDetails?(): Promise<{ screens: Screen[]; }>; };
+let displays: { screens: Screen[]; } | undefined;
+let fallbackDisplays: Area[] = [];
+export function monitors(windows?: (Window | undefined)[]) {
+    if (desktopAreas) return desktopAreas;
+    const sources = displays?.screens.length ? displays.screens : [window.screen,
+        ...(windows ?? watched().map(getWindow)).map(w => w?.screen).filter((s): s is Screen => !!s)];
+    const areas = sources.map(workArea).filter(valid);
+    const next = areas.filter((area, i) => areas.findIndex(other => sameArea(other, area)) === i);
+    if (next.length !== fallbackDisplays.length || next.some((area, i) => !sameArea(area, fallbackDisplays[i])))
+        fallbackDisplays = next;
+    return fallbackDisplays;
+}
+export async function detectDisplays() {
+    const session = generation;
+    if (desktop() && await scanDesktop(true)) return feedback("Detected " + monitors().length + " desktop display(s).");
+    if (!enabled || session !== generation) return;
+    try {
+        const details = await (window as ExtendedWindow).getScreenDetails?.();
+        if (!enabled || session !== generation) return;
+        if (details?.screens.length) {
+            displays = details;
+            updateDisplays();
+            resetPulse();
+            invalidate();
+            return feedback("Detected " + monitors().length + " display(s).");
+        }
+    } catch { /* A permission denial is normal in some Electron builds. */ }
+    if (!enabled || session !== generation) return;
+    displays = undefined;
+    invalidate();
+    feedback("Only screens currently in use are visible. Drag a popout to another screen or restart Discord after rebuilding.");
+}
+export function movable(w: Window) {
+    const doc = liveDocument(w);
+    return !!doc && !fullScreen(w) && !transitioning.has(w) && !expanded.has(w) && !doc.hidden && w.screenX > -30000 && w.screenY > -30000;
+}
+// A resize can be asynchronous. The OS may also add a frame or round the
+// request to physical pixels, so the observed bounds need not equal a.
+// A newer move, layout or return supersedes every pending native response
+// and renderer retry, including repeated moves to the same display.
+export const moves = new WeakMap<Window, object>();
+export const placements = new WeakMap<Window, Area>();
+export const pendingSizes = new WeakMap<Window, Area>();
+export function place(w: Window, a: Area) {
+    if (!movable(w) || !valid(a)) return false;
+    displaced.delete(w);
+    moves.delete(w);
+    placements.set(w, a);
+    pendingSizes.delete(w);
+    if (w.outerWidth !== a.width || w.outerHeight !== a.height) {
+        const before = bounds(w);
+        w.resizeTo(a.width, a.height);
+        if (w.outerWidth === before.width && w.outerHeight === before.height) pendingSizes.set(w, before);
+    }
+    w.moveTo(a.left, a.top);
+    positions.set(w, { last: bounds(w), settleUntil: Date.now() + 600 });
+    return true;
+}
+export function moveToDisplay(w: Window, screen: Area, interactive = false) {
+    if (focusView?.originals.has(w)) endFocus();
+    const doc = liveDocument(w);
+    if (!doc) return;
+    const session = generation, token = {};
+    const current = () => moves.get(w) === token && enabled && session === generation && liveDocument(w) === doc && !returning.has(w);
+    if (!interactive) return center();
+    moves.set(w, token);
+    placements.delete(w);
+    pendingSizes.delete(w);
+    const id = displayIds.get(screen);
+    if (id != null && movable(w)) {
+        void desktopMove(w, id, current).then(moved => {
+            if (moved || !current()) return;
+            if (!desktopAreas?.includes(screen)) return feedback("Displays changed. Choose the destination again.");
+            center();
+        });
+        return;
+    }
+    try { w.focus?.(); } catch { /* The OS may decline focus. */ }
+    if (movable(w)) center();
+    else later(center, 200);
+
+    function center() {
+        if (interactive && !current()) return;
+        if (!movable(w)) {
+            if (interactive) feedback("Restore the popout and exit fullscreen before moving it.");
+            return;
+        }
+        const before = bounds(w);
+        const target = constrain({ ...before, left: screen.left + Math.round((screen.width - before.width) / 2),
+            top: screen.top + Math.round((screen.height - before.height) / 2) }, screen);
+        if (!interactive) { place(w, target); return; }
+        try { if (!place(w, target)) return feedback("Choose a valid display."); }
+        catch { /* Verify the result and try a relative move below. */ }
+        function check(retry: boolean) {
+            if (!enabled || generation !== session || placements.get(w) !== target || liveDocument(w) !== doc || !movable(w)) return;
+            const a = bounds(w);
+            const onScreen = (area: Area) => area.left + area.width / 2 >= screen.left
+                && area.left + area.width / 2 < screen.left + screen.width
+                && area.top + area.height / 2 >= screen.top && area.top + area.height / 2 < screen.top + screen.height;
+            if (onScreen(a) && (!onScreen(before) || (Math.abs(a.left - target.left) <= 24 && Math.abs(a.top - target.top) <= 48)))
+                return feedback("Moved stream to the selected display.");
+            if (retry && typeof w.moveBy === "function") {
+                try { w.moveBy(target.left - a.left, target.top - a.top); } catch { /* Check once more. */ }
+                later(() => check(false), 450);
+                return;
+            }
+            feedback("Could not move this popout. Use Find displays to check access or drag it to the display.");
+        }
+        later(() => check(true), 450);
+    }
+}
+export function snapshot(t: Tile): Slot | undefined {
+    const w = getWindow(t);
+    if (!w || !movable(w) || !valid(bounds(w))) return;
+    return { owner: slotOwner(t), area: bounds(w), pin: isPinned(t), screen: workArea(w.screen) };
+}
+export function putSlot(t: Tile, slot: Slot, position = true) {
+    const w = getWindow(t);
+    if (!w || !valid(slot.area)) return;
+    if (position && movable(w)) {
+        if (valid(slot.screen)) positionOnDisplay(w, slot, monitors());
+        else place(w, slot.area);
+    }
+    setPin(t, slot.pin);
+}
+// Keep temporary fallback positions separate from the preferred display.
+type Placement = Pick<Slot, "screen" | "area">;
+export const displaced = new WeakMap<Window, { original: Placement; fallback: Area; }>();
+const recent = new WeakMap<Window, Placement & { topology: Area[]; }>();
+let topology: Area[] | undefined;
+
+function positionOnDisplay(w: Window, original: Placement, screens: Area[]) {
+    const { area, screen } = original;
+    const target = displayFor(screen, screens);
+    if (target && sameArea(screen, target) && (!activeDisplayList() || titleVisible(area, screens))) place(w, area);
+    else if (target) place(w, scaleArea(area, screen, target));
+    else if (!activeDisplayList() || !screens.length) place(w, area); // Only screens in use are known without permission.
+    else {
+        const home = workArea(window.screen);
+        const fallback = scaleArea(area, screen, displayFor(home, screens) ?? screens[0]);
+        if (place(w, fallback)) displaced.set(w, { original, fallback });
+    }
+}
+
+// ScreenDetails is live. Sample it with the existing status timer so a Dock,
+// scaling or cable change is handled even while the manager is closed.
+export function updateDisplays() {
+    if (!activeDisplayList()) return;
+    const screens = monitors();
+    if (!screens.length) return;
+    const next = screens;
+    const changed = topology !== next;
+    topology = next;
+    for (const { w } of tracked.values()) {
+        if (!movable(w)) continue;
+        const last = recent.get(w), missing = displaced.get(w);
+        const area = bounds(w), screen = workArea(w.screen);
+        if (!valid(area) || !valid(screen)) continue;
+        const changedWhileOpen = last && last.topology !== next;
+        if (missing) {
+            if (changedWhileOpen || displayFor(missing.original.screen, screens)) positionOnDisplay(w, missing.original, screens);
+            else if (!sameArea(area, missing.fallback)) displaced.delete(w);
+        } else if (changedWhileOpen || !displayFor(screen, screens)) {
+            const previous = last ?? { screen, area };
+            const target = displayFor(previous.screen, screens);
+            if (!target || !sameArea(target, previous.screen)) positionOnDisplay(w, previous, screens);
+        }
+        recent.set(w, { screen: workArea(w.screen), area: bounds(w), topology: next });
+    }
+    if (changed) invalidate();
+}
+
+// Focus mode is a temporary arrangement of the existing windows on one
+// display. Keep identities as well as keys so a replacement window never
+// inherits an old session's position.
+type FocusView = {
+    key: string;
+    screen: Area;
+    originals: Map<Window, Area>;
+};
+export let focusView: FocusView | undefined;
+export const delayedWindows = new Map<Window, Placement>();
+export function endFocus() {
+    const previous = focusView;
+    if (!previous) return;
+    focusView = undefined;
+    const screens = monitors();
+    for (const [w, area] of previous.originals) {
+        const original = { screen: previous.screen, area };
+        if (!movable(w)) {
+            if (!w.closed && enabled) delayedWindows.set(w, original);
+            continue;
+        }
+        safely(() => positionOnDisplay(w, original, screens));
+    }
+    invalidate();
+}
+export function focusMode(tile: Tile) {
+    if (focusView?.key === tile.key) return endFocus();
+    const main = getWindow(tile);
+    if (!main || !movable(main)) return feedback("Open a window and leave fullscreen first.");
+    const screen = workArea(main.screen);
+    const windows = [main];
+    for (const t of watched()) {
+        const w = getWindow(t);
+        if (w && w !== main && movable(w) && sameArea(screen, workArea(w.screen))) windows.push(w);
+    }
+    const areas = focusAreas(screen, windows.length);
+    if (!areas.length) return feedback("Focus mode needs room for at least two windowed streams on this display.");
+    endFocus();
+    const originals = new Map(windows.map(w => [w, bounds(w)]));
+    focusView = { key: tile.key, originals, screen };
+    try {
+        windows.forEach((w, i) => place(w, areas[i]));
+        main.focus?.();
+    } catch {
+        endFocus();
+        feedback("Discord could not arrange these windows.");
+    }
+}
+export function checkFocus(tiles: Tile[]) {
+    if (!focusView && !delayedWindows.size) return;
+    const available = new Set(tiles.map(getWindow));
+    for (const [w, original] of delayedWindows) {
+        if (!available.has(w)) delayedWindows.delete(w);
+        else if (movable(w)) {
+            delayedWindows.delete(w);
+            positionOnDisplay(w, original, monitors());
+        }
+    }
+    if (!focusView) return;
+    for (const w of focusView.originals.keys()) {
+        if (!available.has(w) || (movable(w) && !sameArea(workArea(w.screen), focusView.screen))) {
+            endFocus();
+            break;
+        }
+    }
+}
+
+// Wait for movement to settle. Never fight a drag, a tile operation or fullscreen.
+export const positions = new WeakMap<Window, { last: Area; before?: Area; settleUntil?: number; }>();
+export function adjust(w: Window, areas: Map<Window, Area>) {
+    if (focusView?.originals.has(w)) { positions.delete(w); return; }
+    const a = areas.get(w)!, s = workArea(w.screen), prev = positions.get(w);
+    const same = (b?: Area) => b && b.left === a.left && b.top === a.top && b.width === a.width && b.height === a.height;
+    // A new or programmatically positioned window must settle before we
+    // listen for a manual resize. Absorb OS adjustments as the new baseline.
+    const now = Date.now();
+    // A throttled popout can acknowledge resizeTo long after the quiet
+    // interval. Consume the response before looking for another user drag.
+    const waiting = pendingSizes.get(w);
+    const requested = placements.get(w);
+    // Some builds report the outer size immediately and only add the OS
+    // frame later. The requested dimensions then match the content exactly.
+    if (requested && prev && (a.width !== prev.last.width || a.height !== prev.last.height)
+        && requested.width === w.innerWidth && requested.height === w.innerHeight) {
+        pendingSizes.delete(w);
+        positions.set(w, { last: a, settleUntil: now + 350 });
+        return;
+    }
+    if (waiting && (a.width !== waiting.width || a.height !== waiting.height)) {
+        pendingSizes.delete(w);
+        if (requested && Math.abs(a.width - requested.width) <= 32 && Math.abs(a.height - requested.height) <= 64) {
+            positions.set(w, { last: a, settleUntil: now + 350 });
+            return;
+        }
+    }
+    if (!prev || (a.width >= s.width && a.height >= s.height)) {
+        positions.set(w, { last: a, settleUntil: now + 600 });
+        return;
+    }
+    if (prev.settleUntil != null) {
+        if (!same(prev.last)) prev.settleUntil = now + 350;
+        else if (now >= prev.settleUntil) prev.settleUntil = undefined;
+        prev.last = a;
+        return;
+    }
+    if (!same(prev.last)) {
+        positions.set(w, { last: a, before: prev.before ?? prev.last });
+        return;
+    }
+    const old = prev.before;
+    if (!old) return;
+    prev.before = undefined;
+    let target = a;
+    if (profile.options.aspect && (old.width !== a.width || old.height !== a.height)) {
+        // Read geometry only. Discord owns the video and its playback.
+        const video = w.document.querySelector("video");
+        const ratio = video?.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+        const chrome = Math.max(0, w.outerHeight - w.innerHeight) + (w.document.querySelector<HTMLElement>(bar)?.offsetHeight ?? 0);
+        const side = Math.max(0, w.outerWidth - w.innerWidth);
+        if (a.width > side && a.height > chrome) {
+            const fit = correctedSize(a, old, ratio, chrome, side);
+            if (fit.width > s.width || fit.height > s.height) {
+                const width = Math.min(s.width - side, (s.height - chrome) * ratio);
+                fit.width = Math.round(width) + side;
+                fit.height = Math.round(width / ratio) + chrome;
+            }
+            target = constrain(fit, s);
+        }
+    }
+    if (profile.options.snap) {
+        const peers = [...areas].filter(([other]) => other !== w).map(([, area]) => area);
+        target = snapArea(target, s, peers);
+    }
+    if (!same(target)) place(w, target);
+}
+
+// Electron can require user activation in the popout itself. Give the
+// manager a reversible fit-to-display action and put the final click in
+// the document that actually owns the fullscreen request.
+export const expanded = new WeakMap<Window, { area: Area; cancel: (e: KeyboardEvent) => void; }>();
+export function restoreWindow(w: Window, render = true) {
+    const previous = expanded.get(w);
+    if (!previous) return;
+    expanded.delete(w);
+    if (liveDocument(w)) {
+        w.removeEventListener("keydown", previous.cancel, true);
+        if (movable(w) && !returning.has(w)) {
+            try { place(w, previous.area); } catch { trace("Could not restore the window size"); }
+        }
+    }
+    if (render) {
+        clearStatus();
+        invalidate();
+    }
+}
+
+export function invalidateScan() { scan++; }
+export function resetDisplays() {
+    void desktop()?.detach?.().catch(() => {});
+    displays = desktopAreas = undefined;
+    scan++;
+    scanning = undefined;
+    nextScan = 0;
+    topology = undefined;
+    fallbackDisplays = [];
+}

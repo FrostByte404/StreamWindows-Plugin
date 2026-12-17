@@ -1,0 +1,209 @@
+#vc-stream-windows-manager {
+    --sw-border: var(--border-subtle, #81849940);
+    --sw-quiet: var(--background-mod-subtle, #81849919);
+    display: grid;
+    grid-template-columns: 155px minmax(0, 1fr);
+    color: var(--text-default, inherit);
+    font: 14px/1.5 var(--font-primary, system-ui);
+    gap: 14px;
+    padding: 4px;
+
+    & nav {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        border-right: 1px solid var(--sw-border);
+        padding-right: 12px;
+    }
+
+    & section {
+        min-width: 0;
+        min-height: min(370px, 47vh);
+        max-height: 55vh;
+        overflow: auto;
+        padding: 0 5px 8px;
+    }
+
+    & h2,
+    & h3 {
+        font-weight: 650;
+        margin-bottom: 10px;
+    }
+
+    & h2 { font-size: 19px; }
+    & h3 { margin-top: 22px; }
+    & p { margin: 6px 0 13px; }
+
+    & small,
+    & footer,
+    & p {
+        color: var(--text-muted, inherit);
+        font-size: 13px;
+    }
+
+    & small { display: block; }
+    & strong { font-weight: 600; }
+    & pre { white-space: pre-wrap; }
+
+    & footer {
+        grid-column: 1/-1;
+        border-top: 1px solid var(--sw-border);
+        padding: 12px 0 2px;
+        overflow-wrap: anywhere;
+    }
+
+    & button,
+    & input[type="text"],
+    & select {
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--sw-border);
+        background: var(--sw-quiet);
+        font: inherit;
+        font-size: 13px;
+        font-weight: 550;
+        color: inherit;
+        cursor: pointer;
+    }
+
+    & option { background: var(--background-base-low, #222); }
+    & nav button {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        text-align: left;
+        white-space: nowrap;
+        padding: 10px 9px;
+        border-color: transparent;
+        background: none;
+    }
+    & nav button svg { flex-shrink: 0; }
+    & a { color: var(--text-link, #839fff); font-weight: 600; padding: 6px; }
+    & .vc-sw-count { margin: -4px 0 14px; font-variant-numeric: tabular-nums; }
+    & textarea[aria-label="Diagnostics report"] { margin-top: 12px; }
+    & button, & select { transition: background-color 120ms ease, border-color 120ms ease; }
+    & button:disabled { opacity: 0.5; cursor: default; }
+    & button:hover:enabled { background: var(--background-mod-normal, #808aa833); }
+    & button.vc-sw-primary:enabled,
+    & button[aria-pressed="true"]:enabled { color: white; background: #4855bf; }
+    & :focus-visible { outline: 2px solid var(--focus-primary, #879aff); outline-offset: 1px; }
+    & input[type="text"] { min-width: 90px; flex: 1; cursor: text; }
+    & input[type="range"] { width: 112px; accent-color: #7e89ff; }
+    & input[type="checkbox"] {
+        appearance: auto;
+        width: 19px;
+        height: 19px;
+        margin: 0;
+        accent-color: #5865f2;
+        cursor: pointer;
+    }
+
+    & .vc-sw-row,
+    & .vc-sw-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+    }
+
+    & .vc-sw-row {
+        padding: 12px 0;
+        border-bottom: 1px solid var(--sw-border);
+        margin-bottom: 8px;
+    }
+
+    & .vc-sw-row > div:first-child {
+        flex: 1 1 110px;
+        overflow-wrap: anywhere;
+    }
+
+    & .vc-sw-card {
+        background: var(--sw-quiet);
+        margin-top: 12px;
+        border: 1px solid var(--sw-border);
+        padding: 12px;
+        border-radius: 12px;
+    }
+
+    & .vc-sw-card .vc-sw-row { margin: 0; border: 0; padding: 0; }
+    & .vc-sw-card .vc-sw-actions { margin-top: 10px; }
+}
+
+@media (max-width: 760px) {
+    #vc-stream-windows-manager {
+        grid-template-columns: minmax(0, 1fr);
+
+        & nav {
+            flex-direction: row;
+            overflow-x: auto;
+            border: 0;
+        }
+    }
+}
+
+#vc-stream-windows-manager {
+    & .vc-sw-displays {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+        gap: 16px;
+        margin: 16px 0;
+    }
+    & .vc-sw-displays select { width: 100%; margin: 6px 0; }
+    & select { max-width: 100%; }
+    & .vc-sw-preview {
+        position: relative;
+        border: 2px solid var(--sw-border);
+        border-radius: 8px;
+        background: var(--sw-quiet);
+        max-height: 260px;
+        min-height: 92px;
+        width: 100%;
+        box-sizing: border-box;
+    }
+    & .vc-sw-preview button {
+        position: absolute;
+        box-sizing: border-box;
+        padding: 3px;
+        background: #767ee333;
+        border: 2px solid var(--background-base-low, #222);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-size: 12px;
+    }
+    & .vc-sw-preview button[aria-pressed="true"] { z-index: 1; }
+    & button[draggable="true"] { cursor: grab; }
+    & .vc-sw-dimensions label { flex: 1 1 70px; min-width: 0; text-transform: capitalize; }
+    & textarea,
+    & input[type="number"] {
+        display: block;
+        box-sizing: border-box;
+        padding: 7px;
+        font: inherit;
+        color: inherit;
+        width: 100%;
+        background: var(--sw-quiet);
+        border: 1px solid var(--sw-border);
+        border-radius: 6px;
+        margin-bottom: 8px;
+    }
+    & textarea { font: 12px/1.5 monospace; min-height: 145px; resize: vertical; }
+    & .vc-sw-try { margin: 12px 0 6px; }
+}
+
+#vc-stream-windows-manager .vc-sw-level {
+    flex: 1 1 100%;
+    & input { flex: 1 1 120px; min-width: 70px; }
+    & span { min-width: 42px; text-align: right; font-variant-numeric: tabular-nums; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    #vc-stream-windows-manager section { animation: vc-sw-enter 140ms ease-out; }
+}
+@keyframes vc-sw-enter {
+    from { opacity: 0.4; transform: translateY(3px); }
+    to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+    #vc-stream-windows-manager button, #vc-stream-windows-manager select { transition: none; }
+}
