@@ -14,14 +14,18 @@ function parentOf(event: IpcMainInvokeEvent) {
     if (parent.isDestroyed() || !event.senderFrame || event.senderFrame !== parent.mainFrame ||
         !/^https:\/\/(?:(?:ptb|canary|stable)\.)?discord(?:app)?\.com$/.test(parent.mainFrame.origin))
         throw Error("Stream windows require the Discord desktop client.");
-    if (!observed.has(parent)) {
-        const remember = (child: BrowserWindow, details: { frameName: string; }) => {
-            if (details.frameName?.startsWith(prefix)) children.set(child, { parent, key: details.frameName });
-        };
-        parent.on("did-create-window", remember);
-        observed.set(parent, () => parent.removeListener("did-create-window", remember));
-    }
     return parent;
+}
+
+// Only snapshots start observation. A fullscreen exit can arrive after detach,
+// including when the renderer is undoing a late fullscreen entry.
+function observe(parent: WebContents) {
+    if (observed.has(parent)) return;
+    const remember = (child: BrowserWindow, details: { frameName: string; }) => {
+        if (details.frameName?.startsWith(prefix)) children.set(child, { parent, key: details.frameName });
+    };
+    parent.on("did-create-window", remember);
+    observed.set(parent, () => parent.removeListener("did-create-window", remember));
 }
 
 export function detach(event: IpcMainInvokeEvent) {
@@ -50,11 +54,12 @@ function match(parent: WebContents, keys: string[]) {
 export function snapshot(event: IpcMainInvokeEvent, keys: string[]) {
     const windows: DesktopWindow[] = [];
     const parent = parentOf(event);
+    observe(parent);
     if (keys.length) for (const [key, win] of match(parent, keys)) {
         if (win) windows.push({ key, id: win.id, full: win.isFullScreen() });
     }
     return {
-        build: "SW_NATIVE_114_RELEASE",
+        build: "SW_NATIVE_115_RELEASE",
         displays: screen.getAllDisplays().map(({ id, workArea: a }) => ({
             id, left: a.x, top: a.y, width: a.width, height: a.height
         })),
