@@ -35,12 +35,14 @@ function fromAmplitude(amplitude: number) {
 type VolumeUnits = "auto" | "percent" | "gain";
 type SliderWrite = { stale: Set<number>; level: number; until: number; };
 
+type TemporaryMute = { raw: number; amplitude?: number; acknowledged: boolean; };
+
 type AudioState = {
     mediaStore?: { getLocalVolume?(owner: string, context: "stream"): number; };
     audioActions?: AudioActions;
     audioUnits: WeakMap<Connection, number>;
     unitOverrides: WeakMap<Connection, VolumeUnits>;
-    silent: WeakMap<Connection, { raw: number; amplitude: number; }>;
+    silent: WeakMap<Connection, TemporaryMute>;
     sliderWrites: WeakMap<Connection, SliderWrite>;
 };
 
@@ -87,15 +89,19 @@ function createTarget(t: Tile, connections: Connection[] | Map<string, Connectio
     const read = () => {
         const raw = c.getLocalVolume!(t.ownerId);
         if (!Number.isFinite(raw) || raw < 0 || (!native && raw > 200)) return NaN;
-        let level: number;
-        if (native) {
-            const value = amplitude();
-            if (!Number.isFinite(value) || value < 0 || value > 200) return NaN;
-            const muted = silent.get(c);
-            if (muted && muted.amplitude === value && raw === 0) return 0;
+        const value = native ? amplitude() : undefined;
+        if (native && (value == null || !Number.isFinite(value) || value < 0 || value > 200)) return NaN;
+        const muted = silent.get(c);
+        if (muted) {
+            // Connection writes can be queued. Only the unchanged pre-mute
+            // reading may be stale, and only until we first see our zero.
+            if (muted.amplitude === value && (raw === 0 || (!muted.acknowledged && raw === muted.raw))) {
+                if (raw === 0) muted.acknowledged = true;
+                return 0;
+            }
             silent.delete(c);
-            level = fromAmplitude(value);
-        } else level = raw * volumeScale(c, t.ownerId, raw, state);
+        }
+        let level = value != null ? fromAmplitude(value) : raw * volumeScale(c, t.ownerId, raw, state);
         level = Math.round(level * 100) / 100;
         const pending = sliderWrites.get(c);
         if (pending) {
@@ -112,32 +118,32 @@ function createTarget(t: Tile, connections: Connection[] | Map<string, Connectio
             if (!Number.isFinite(n) || !live()) return false;
             try {
                 const percent = Math.min(200, Math.max(0, n));
-                if (native) {
-                    if (!transient) {
-                        // Pair the same stream-scoped action and store. The
-                        // connection getter may be capped at 2 indefinitely.
-                        actions!.setLocalVolume(t.ownerId, toAmplitude(percent), "stream");
-                    } else if (!percent) {
-                        // Solo and mute-all must never persist in Discord.
-                        const raw = c.getLocalVolume!(t.ownerId);
-                        const value = amplitude();
-                        if (!Number.isFinite(raw) || raw <= 0 || !Number.isFinite(value) || value <= 0) return false;
+                if (transient) {
+                    // Solo never touches Discord's persisted volume. Queue the
+                    // exact inverse on the same connection even on early stop.
+                    const raw = c.getLocalVolume!(t.ownerId);
+                    const value = native ? amplitude() : undefined;
+                    if (!percent) {
+                        if (!Number.isFinite(raw) || raw <= 0 || (native && (value == null || !Number.isFinite(value) || value <= 0))) return false;
                         c.setLocalVolume!(t.ownerId, 0);
-                        silent.set(c, { raw, amplitude: value });
+                        silent.set(c, { raw, amplitude: value, acknowledged: false });
                     } else {
                         const saved = silent.get(c);
-                        if (!saved || saved.amplitude !== amplitude() || c.getLocalVolume!(t.ownerId) !== 0) return false;
+                        if (!saved || saved.amplitude !== value || (raw !== 0 && (saved.acknowledged || raw !== saved.raw))) return false;
                         c.setLocalVolume!(t.ownerId, saved.raw);
                         silent.delete(c);
                     }
-                    sliderWrites.delete(c);
-                    return true;
+                } else if (native) {
+                    // Pair the same stream-scoped action and store. The
+                    // connection getter may be capped at 2 indefinitely.
+                    actions!.setLocalVolume(t.ownerId, toAmplitude(percent), "stream");
+                } else {
+                    const raw = c.getLocalVolume!(t.ownerId);
+                    if (!Number.isFinite(raw) || raw < 0 || raw > 200) return false;
+                    const scale = volumeScale(c, t.ownerId, raw, state);
+                    c.setLocalVolume!(t.ownerId, percent / scale);
+                    audioUnits.set(c, scale);
                 }
-                const raw = c.getLocalVolume!(t.ownerId);
-                if (!Number.isFinite(raw) || raw < 0 || raw > 200) return false;
-                const scale = volumeScale(c, t.ownerId, raw, state);
-                c.setLocalVolume!(t.ownerId, percent / scale);
-                audioUnits.set(c, scale);
                 sliderWrites.delete(c);
                 return true;
             } catch { return false; }
@@ -147,7 +153,7 @@ function createTarget(t: Tile, connections: Connection[] | Map<string, Connectio
 
 let audioActions: AudioActions | undefined;
 let nextActionLookup = 0;
-let silent = new WeakMap<Connection, { raw: number; amplitude: number; }>();
+let silent = new WeakMap<Connection, TemporaryMute>();
 
 let audioUnits = new WeakMap<Connection, number>();
 let unitOverrides = new WeakMap<Connection, VolumeUnits>();

@@ -79,6 +79,7 @@ function StreamCard({ tile, model: m, w, screens }: StreamProps & { w?: Window; 
             <Row title={name} hint={tile.camera ? position : "Screen share · " + position}>
                 {w
                     ? <button onClick={() => w.focus()}>Bring forward</button>
+                    : m.opening(tile) ? <button onClick={() => m.act(() => m.run("return", tile))}>Cancel</button>
                     : <button className="vc-sw-primary" disabled={m.detached(tile)}
                         onClick={() => m.act(() => m.run("open", tile))}>Pop out</button>}
             </Row>
@@ -120,7 +121,7 @@ function Card(props: StreamProps & { w?: Window; screens: Area[]; }) {
     return React.useMemo(() => <StreamCard {...props} />, [
         t.key, owner, m.titleFor(owner), w, w?.outerWidth, w?.outerHeight, screens,
         w && m.fullScreen(w), w && m.expanded(w), w && m.isPinned(t), w && m.movable(w),
-        !w && m.detached(t), m.focused === t.key, m.profile.friends.some(s => s.owner === owner),
+        !w && m.detached(t), !w && m.opening(t), m.focused === t.key, m.profile.friends.some(s => s.owner === owner),
         m.options.audio, m.level(t), m.solo === t.key, m.mixing, m.channelCount
     ]);
 }
@@ -130,7 +131,7 @@ function Streams({ model: m }: Props) {
     const windows = tiles.map(m.getWindow);
     const screens = m.monitors(windows);
     const count = windows.filter(Boolean).length;
-    if (!tiles.length) return <div className="vc-sw-card">
+    if (!tiles.length && !m.canReturn) return <div className="vc-sw-card">
         <strong>Ready for video</strong>
         <p>Join a call with a live camera or watch a screen share to open it here. You can design a layout before the call starts.</p>
     </div>;
@@ -144,7 +145,8 @@ function Streams({ model: m }: Props) {
             <div className="vc-sw-actions">
                 {(["open", "grid", "home", "return"] as const).map(id => (
                     <button key={id} className={id === "open" ? "vc-sw-primary" : undefined}
-                        disabled={id === "open" ? tiles.every((t, i) => windows[i] || m.detached(t)) : count < (id === "grid" ? 2 : 1)}
+                        disabled={id === "return" ? !m.canReturn : id === "open"
+                            ? tiles.every((t, i) => windows[i] || m.detached(t)) : count < (id === "grid" ? 2 : 1)}
                         onClick={() => m.act(() => m.run(id))}>{m.labels[id]}</button>
                 ))}
                 <button onClick={() => void m.detectDisplays()}>Find displays</button>
@@ -154,12 +156,14 @@ function Streams({ model: m }: Props) {
     );
 }
 
-type Draft = { slots: Slot[]; name: string; editing?: Preset; };
+type Draft = { slots: Slot[]; name: string; editing?: Preset; selected?: number; dirty?: boolean; };
+type Design = { draft: Draft | null; edit(draft: Draft | null): void; };
 
-function Editor({ model: m, draft, close }: Props & { draft: Draft; close(): void; }) {
-    const [slots, setSlots] = useState(draft.slots);
-    const [name, setName] = useState(draft.name);
-    const [selected, select] = useState(0);
+function Editor({ model: m, draft, edit }: Props & { draft: Draft; edit: Design["edit"]; }) {
+    const { slots, name, selected = 0 } = draft;
+    const close = () => edit(null);
+    const select = (index: number) => edit({ ...draft, selected: index });
+    const setSlots = (slots: Slot[], index = selected) => edit({ ...draft, slots, selected: index, dirty: true });
     const tiles = m.visibleTiles;
     const screens = m.monitors(m.visibleTiles.map(m.getWindow));
     const active = slots[selected];
@@ -172,8 +176,7 @@ function Editor({ model: m, draft, close }: Props & { draft: Draft; close(): voi
     function assign(i: number, owner: string) {
         if (owner && !owners.includes(owner)) return;
         setSlots(slots.map((s, j) => i === j ? { ...s, owner }
-            : owner && s.owner === owner ? { ...s, owner: slots[i].owner } : s));
-        select(i);
+            : owner && s.owner === owner ? { ...s, owner: slots[i].owner } : s), i);
     }
     function arrange(screen: Area, design: string) {
         const here = (s: Slot) => m.displayFor(s.screen, screens) === screen;
@@ -185,8 +188,7 @@ function Editor({ model: m, draft, close }: Props & { draft: Draft; close(): voi
         const next = areas.map((area, i) => ({
             area, screen, pin: prior[i]?.pin ?? false, owner: prior[i]?.owner || free.shift() || ""
         }));
-        setSlots([...keep, ...next]);
-        select(next.length ? keep.length : 0);
+        setSlots([...keep, ...next], next.length ? keep.length : 0);
     }
     function save() {
         const error = m.savePreset(name, false, slots, draft.editing);
@@ -194,18 +196,20 @@ function Editor({ model: m, draft, close }: Props & { draft: Draft; close(): voi
         m.notify("Layout saved.");
         close();
     }
+    // Use the preview's coordinate system. Rebase only the slot actually edited.
+    const screen = active && (m.displayFor(active.screen, screens) ?? active.screen);
+    const area = active && m.scaleArea(active.area, active.screen, screen);
     function adjust(key: keyof Area, value: number) {
         if (!Number.isFinite(value)) return;
-        const { screen, area } = active;
         const next = { ...area, [key]: Math.round(value) + (key === "left" || key === "top" ? screen[key] : 0) };
         next.width = Math.max(180, Math.min(screen.width, next.width));
         next.height = Math.max(100, Math.min(screen.height, next.height));
-        update(selected, { area: m.scaleArea(next, screen, screen) });
+        if (!m.sameArea(next, area)) update(selected, { screen, area: m.scaleArea(next, screen, screen) });
     }
     return <>
         <div className="vc-sw-actions">
             <input type="text" aria-label="Design name" maxLength={36} placeholder="Layout name"
-                value={name} onChange={e => setName(e.currentTarget.value)} />
+                value={name} onChange={e => edit({ ...draft, name: e.currentTarget.value, dirty: true })} />
             <button className="vc-sw-primary" disabled={!slots.length} onClick={save}>{draft.editing ? "Save changes" : "Save layout"}</button>
             <button onClick={close}>Cancel</button>
         </div>
@@ -263,12 +267,10 @@ function Editor({ model: m, draft, close }: Props & { draft: Draft; close(): voi
             <button disabled={!screens.length || slots.length >= 50} onClick={() => {
                 const screen = (active && m.displayFor(active.screen, screens)) || screens[0];
                 const area = m.scaleArea(m.template(screen, "Four-grid")[0], screen, screen);
-                select(slots.length);
-                setSlots([...slots, { screen, area, pin: false, owner: "" }]);
+                setSlots([...slots, { screen, area, pin: false, owner: "" }], slots.length);
             }}>Add custom slot</button>
             {active && <button onClick={() => {
-                setSlots(slots.filter((_, i) => selected !== i));
-                select(0);
+                setSlots(slots.filter((_, i) => selected !== i), 0);
             }}>Remove slot</button>}
         </div>
         {active && <div className="vc-sw-card">
@@ -289,7 +291,7 @@ function Editor({ model: m, draft, close }: Props & { draft: Draft; close(): voi
             </div>
             <div className="vc-sw-actions vc-sw-dimensions">
                 {(["left", "top", "width", "height"] as const).map(key => {
-                    const value = active.area[key] - (key === "left" || key === "top" ? active.screen[key] : 0);
+                    const value = area[key] - (key === "left" || key === "top" ? screen[key] : 0);
                     return <label key={key}>{key}
                         <input type="number" key={selected + "/" + value} defaultValue={value}
                             onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
@@ -310,16 +312,32 @@ function Editor({ model: m, draft, close }: Props & { draft: Draft; close(): voi
 }
 
 function LayoutRow({ model: m, preset, edit, share }: Props & { preset: Preset; edit(draft: Draft): void; share(text: string): void; }) {
-    const [confirm, setConfirm] = useState<"update" | "delete" | null>(null);
+    const [confirm, setConfirm] = useState<"update" | "delete" | ReturnType<Model["captureLayout"]> | null>(null);
+    const partial = confirm && typeof confirm === "object" ? confirm : null;
+    const fewer = partial && partial.slots.length < preset.slots.length;
     function commit() {
-        if (confirm === "update") m.notify(m.savePreset(preset.name, true) || "Layout updated.");
         if (confirm === "delete") m.remove(preset);
+        else if (confirm) {
+            const capture = confirm === "update" ? m.captureLayout() : confirm;
+            if (confirm === "update" && capture.slots.length && (capture.skipped || capture.slots.length < preset.slots.length)) {
+                // Confirm the exact snapshot shown here, even if another window changes.
+                setConfirm(capture);
+                return;
+            }
+            m.notify(m.savePreset(preset.name, true, capture.slots, preset) || "Layout updated.");
+        }
         setConfirm(null);
     }
     return (
         <Row title={preset.name} hint={preset.slots.length + " window(s)"}>
             {confirm ? <>
-                <button onClick={commit}>{confirm === "update" ? "Replace layout" : "Delete layout"}</button>
+                {partial && <span role="alert">
+                    {`Replace ${preset.slots.length} saved slots with ${partial.slots.length}? ` +
+                        (partial.skipped ? `Skipped ${partial.skipped} open ${partial.skipped === 1 ? "window" : "windows"}. ` : "") +
+                        "Cancel to keep the original."}
+                </span>}
+                <button onClick={commit}>{partial ? (fewer ? "Save fewer windows" : "Save partial layout")
+                    : confirm === "update" ? "Replace layout" : "Delete layout"}</button>
                 <button onClick={() => setConfirm(null)}>Cancel</button>
             </> : <>
                 <button onClick={() => m.act(() => m.applyPreset(preset))}>Apply</button>
@@ -333,7 +351,7 @@ function LayoutRow({ model: m, preset, edit, share }: Props & { preset: Preset; 
     );
 }
 
-function Layouts({ model: m }: Props) {
+function Layouts({ model: m, draft, edit }: Props & Design) {
     const [name, setName] = useState("");
     const screens = m.monitors(m.visibleTiles.map(m.getWindow));
     function preferred(s: Slot) {
@@ -341,10 +359,9 @@ function Layouts({ model: m }: Props) {
         return (display ? "Display " + (screens.indexOf(display) + 1) : "Display unavailable")
             + " · " + s.area.width + " × " + s.area.height + (s.pin ? " · Pinned" : "");
     }
-    const [draft, edit] = useState<Draft | null>(null);
     const [transfer, setTransfer] = useState<string | null>(null);
     const [code, setCode] = useState("");
-    if (draft) return <Editor model={m} draft={draft} close={() => edit(null)} />;
+    if (draft) return <Editor model={m} draft={draft} edit={edit} />;
     if (transfer !== null) return <>
         <h3>{transfer ? "Export layout" : "Import layout"}</h3>
         <p>{transfer ? "Copy this text to share sizes, positions and pins. Streamer IDs and the layout name are omitted."
@@ -405,7 +422,7 @@ function Shortcuts({ model: m }: Props) {
             <Toggle model={m} option="shortcuts" label="Main window shortcuts" hint="Active while Discord has focus, outside text fields." />
             {(Object.keys(m.defaults) as Action[]).map(action => (
                 <Row key={action} title={m.labels[action]}>
-                    <button aria-pressed={recording === action} onClick={() => setRecording(action)}
+                    <button data-sw-recording={recording === action || undefined} aria-pressed={recording === action} onClick={() => setRecording(action)}
                         onBlur={() => setRecording(null)}
                         onKeyDown={e => {
                             if (recording !== action || e.key === "Tab") return;
@@ -483,7 +500,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.1.2" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.1.3" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>
@@ -504,12 +521,12 @@ function Support({ model: m }: Props) {
     </>;
 }
 
-function PageContent({ page, model: m }: Props & { page: Page; }) {
+function PageContent({ page, model: m, draft, edit }: Props & Design & { page: Page; }) {
     const toggle = (option: Parameters<Model["changeSetting"]>[0], label: string, hint: string) =>
         <Toggle model={m} option={option} label={label} hint={hint} />;
     switch (page) {
         case "Streams": return <Streams model={m} />;
-        case "Layouts": return <Layouts model={m} />;
+        case "Layouts": return <Layouts model={m} draft={draft} edit={edit} />;
         case "Shortcuts": return <Shortcuts model={m} />;
         case "General": return <>
             {toggle("button", "Show Stream Manager button", "Move over a share, camera or popout to show the button. It fades when idle.")}
@@ -556,9 +573,20 @@ const icons: Record<Page, string> = {
     Advanced: "M5 7 10 12 5 17 M12 17h7"
 };
 
-export function Manager({ model, modalProps }: Props & { modalProps: RenderModalProps; }) {
+type ManagerProps = Props & {
+    modalProps: RenderModalProps;
+    dialog: { confirm?: () => void; close(): void; };
+};
+export function Manager({ model, modalProps, dialog }: ManagerProps) {
     useModel(model);
     const [page, select] = useState<Page>("Streams");
+    const [draft, edit] = useState<Draft | null>(null);
+    const [discard, askDiscard] = useState(false);
+    React.useEffect(() => {
+        if (!draft?.dirty) return;
+        dialog.confirm = () => askDiscard(true);
+        return () => { delete dialog.confirm; };
+    }, [dialog, draft?.dirty]);
     return (
         <Modal {...modalProps} title="Stream Manager" size="lg">
             <div id="vc-stream-windows-manager">
@@ -581,10 +609,17 @@ export function Manager({ model, modalProps }: Props & { modalProps: RenderModal
                             <p>Retry after Discord loads. If this continues, check for a compatible client or restore your previous build in the installer.</p>
                             <button onClick={() => model.recheck()}>Check again</button>
                         </div>}
-                        {model.ready ? <PageContent model={model} page={page} /> : !model.health.length && <p>Loading settings…</p>}
+                        {discard ? <div role="alert" className="vc-sw-card">
+                            <strong>Discard your unsaved layout changes?</strong>
+                            <div className="vc-sw-actions">
+                                <button className="vc-sw-primary" onClick={() => { askDiscard(false); select("Layouts"); }}>Keep editing</button>
+                                <button onClick={dialog.close}>Discard and close</button>
+                            </div>
+                        </div> : model.ready ? <PageContent model={model} page={page} draft={draft} edit={edit} />
+                            : !model.health.length && <p>Loading settings…</p>}
                     </ErrorBoundary>
                 </section>
-                <footer role="status">{model.status || "StreamWindows 1.1.2 · Cameras and screen shares · Settings are saved locally"}</footer>
+                <footer role="status">{model.status || "StreamWindows 1.1.3 · Cameras and screen shares · Settings are saved locally"}</footer>
             </div>
         </Modal>
     );

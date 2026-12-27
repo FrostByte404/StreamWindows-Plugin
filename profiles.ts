@@ -147,9 +147,14 @@ export function currentAccount() {
     catch { fault("getCurrentUser"); return ""; }
 }
 export function loadProfile() {
+    const signedOut = !account;
     const id = account = currentAccount(), version = ++generation;
     ready = readOnly = false;
     profile = freshProfile();
+    // Discord may start before UserStore is ready. Leave the legacy values
+    // in their original store until there is an account to migrate them to.
+    // A real logout still clears the previous account's mirrored settings.
+    if (!id && signedOut) return;
     // Mirror the host settings UI into each account's existing profile.
     // Import legacy global values once, before another account can use them.
     const legacy = behavior();

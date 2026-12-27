@@ -23,10 +23,10 @@ export function binding(action: Action, e: KeyboardEvent) {
 
 export function handleShortcut(e: KeyboardEvent, openManager: () => void, run: (command: Command) => void) {
     if (!settings.store.shortcuts || e.defaultPrevented || e.repeat || e.isComposing || e.getModifierState?.("AltGraph")) return;
-    if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("input,textarea,select,[role=textbox]"))) return;
+    if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("input,textarea,select,[role=textbox],[data-sw-recording]"))) return;
     const keys = chord(e);
     const command = (Object.keys(defaults) as Action[]).find(k => profile.keys[k] === keys);
-    if (managerKey && command !== "manager") return;
+    if (managerKey && command !== "manager" && command !== "return") return;
     if (!keys || !command || command === "fullscreen" || (command !== "manager" && !voiceChannel())) return;
     e.preventDefault();
     e.stopPropagation();

@@ -113,8 +113,8 @@ export function syncLayers(m: Model, hosts: HTMLElement[], windows: Iterable<Pop
 export function checkLayers() {
     for (const [host, layer] of layers) {
         try {
-            const node = host.querySelector?.(":scope > .vc-sw-layer");
-            if (host.isConnected === false || (host.querySelector && (!node || layer.expected.some(selector => !node.querySelector(selector)))))
+            const node = host.querySelector(":scope > .vc-sw-layer");
+            if (host.isConnected === false || !node || layer.expected.some(selector => !node.querySelector(selector)))
                 layer.dirty = true;
         } catch { layer.dirty = true; }
     }

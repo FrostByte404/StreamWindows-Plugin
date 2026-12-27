@@ -122,11 +122,18 @@ export function scaleArea(a: Area, from: Area, to: Area) {
 }
 
 // The portable format deliberately omits account IDs and desktop coordinates.
-export function exportLayout(slots: Slot[]) {
+export function exportLayout(slots: Slot[], displays: Area[] = []) {
+    // Number the used displays in editor order, independent of slot order.
     const screens: Area[] = [];
+    for (const { screen } of slots)
+        if (!screens.some(s => sameArea(s, screen))) screens.push(screen);
+    const order = (screen: Area) => {
+        const display = displayFor(screen, displays);
+        return display ? displays.indexOf(display) : displays.length;
+    };
+    screens.sort((a, b) => order(a) - order(b) || a.left - b.left || a.top - b.top);
     const windows = slots.map(({ area: original, screen, pin }) => {
         const area = constrain(original, screen);
-        if (!screens.some(s => sameArea(s, screen))) screens.push(screen);
         return { display: screens.findIndex(s => sameArea(s, screen)), pin,
             x: (area.left - screen.left) / screen.width, y: (area.top - screen.top) / screen.height,
             width: area.width / screen.width, height: area.height / screen.height };

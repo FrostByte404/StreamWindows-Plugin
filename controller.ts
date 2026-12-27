@@ -15,7 +15,7 @@ import { binding, handleShortcut } from "./shortcuts";
 import { Manager } from "./ui";
 import { cameraGapUntil, incompleteCameras, reconnecting, resetVideo, titleFor, voiceChannel, watched } from "./video";
 import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, isPinned, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, setPin, storedWindow, tracked } from "./windowState";
-import { cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, open, queueTile, refreshWindows, releaseWindows, resetWindows, tileWindows, trackWindows, undoPending, untrack, waitingForMount } from "./windows";
+import { cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
 
 function run(command: Command, selected?: Tile) {
     if (!enabled) return;
@@ -29,10 +29,11 @@ function run(command: Command, selected?: Tile) {
                 automatic.clear();
                 recovery.clear();
                 planned.clear();
-                for (const tile of [...pending.values()]) if (!getWindow(tile)) cancelOpening(tile);
             }
         }
-        const tiles = watched().filter(t => !selected || selected.key === t.key);
+        const live = watched();
+        const targets = command === "return" ? returnTargets(live) : live;
+        const tiles = selected ? targets.filter(t => t.key === selected.key) : targets;
         if (!tiles.length) return notify("Join a call with a live camera or watch a screen share first.");
         if (command === "grid" || command === "home" || command === "return") endFocus();
         if (command === "grid") return tileWindows(tiles);
@@ -73,7 +74,7 @@ function run(command: Command, selected?: Tile) {
             const finish = () => {
                 if (generation !== session) return;
                 for (const { tile, w, doc } of closing) safely(() => {
-                    if (storedWindow(tile) !== w || liveDocument(w) !== doc) { returning.delete(w); return; }
+                    if (currentAccount() !== account || voiceChannel() !== tile.channelId || storedWindow(tile) !== w || liveDocument(w) !== doc) { returning.delete(w); return; }
                     try { dispatch("POPOUT_WINDOW_CLOSE", { key: tile.key }); }
                     catch (error) { returning.delete(w); throw error; }
                     if (storedWindow(tile) === w && liveDocument(w)) later(() => {
@@ -122,7 +123,9 @@ export const patch: NavContextMenuPatchCallback = (children, props) => {
     children.push(React.createElement(Menu.MenuItem, {
         id: "vc-stream-windows-manager", label: "Stream Manager", action: () => openManager()
     }));
-    if (detached(current)) {
+    if (pending.has(current.key) && !getWindow(current)) {
+        children.push(item("cancel", "Cancel Popout", "return", current));
+    } else if (detached(current)) {
         if (getWindow(current)) children.push(item("back", current.camera ? "Return This Camera" : "Return This Stream", "return", current));
     } else {
         if (!findGroupChildrenByChildId("call-tile-popout", children))
@@ -133,7 +136,7 @@ export const patch: NavContextMenuPatchCallback = (children, props) => {
         children.push(item("all", "Pop Out All Watched", "open"));
     if (tiles.filter(t => getWindow(t)).length >= 2)
         children.push(item("grid", "Tile Stream Windows", "grid"));
-    if (tiles.some(t => getWindow(t)))
+    if (canReturn(tiles))
         children.push(item("return", "Return All Watched", "return"));
 };
 
@@ -175,12 +178,22 @@ export function queueAutoOpen(streamKey: string) {
 
 let tickId: number | undefined, period = 0;
 
-function currentSlots() {
-    return watched().map(snapshot).filter((x): x is Slot => !!x);
+function captureLayout() {
+    const open = returnTargets(watched()).filter(t => getWindow(t));
+    const slots = open.map(snapshot).filter((x): x is Slot => !!x);
+    return { slots, skipped: open.length - slots.length };
 }
-function savePreset(name: string, overwrite = false, slots = currentSlots(), editing?: Preset) {
+function currentSlots() {
+    return captureLayout().slots;
+}
+function savePreset(name: string, overwrite = false, slots?: Slot[], editing?: Preset) {
     name = name.trim().slice(0, 36);
     if (!name) return "Enter a layout name.";
+    if (!slots) {
+        const capture = captureLayout();
+        if (capture.skipped) return "Restore minimized windows and exit fullscreen before saving.";
+        slots = capture.slots;
+    }
     if (!slots.length) return "Open a window and leave fullscreen first.";
     if (slots.length > 50 || slots.some(s => !valid(s.area) || !valid(s.screen))) return "Use up to 50 windows at least 180 × 100 pixels each.";
     const existing = profile.presets.find(p => p.name.toLowerCase() === name.toLowerCase());
@@ -345,7 +358,7 @@ function refreshState() {
 function updatePolling() {
     const moving = !settings.store.autoTile && (profile.options.snap || profile.options.aspect);
     const audio = needsAudioPolling();
-    const statusNeeded = waitingForMount || cancelledOpens.size || (cameraGapUntil > Date.now() && tracked.size) || (moving || activeDisplayList() || desktop() || profile.options.restore) && tracked.size
+    const statusNeeded = unmountedWindows.size || cancelledOpens.size || (cameraGapUntil > Date.now() && tracked.size) || (moving || activeDisplayList() || desktop() || profile.options.restore) && tracked.size
         || recovery.size || pending.size || managerKey || focusView || delayedWindows.size || audio;
     const needed = enabled && account && IS_DISCORD_DESKTOP && (statusNeeded || historySaves.size);
     const ms = !needed ? 0 : !statusNeeded ? (profile.options.eco ? 2400 : 900)
@@ -414,7 +427,16 @@ function showManager() {
     visibleTiles = watched();
     syncAudio(visibleTiles, true);
     const session = ++managerSession;
-    const key: string = openModal(props => React.createElement(Manager, { modalProps: props, model }), {
+    // Only user-initiated closes go through the draft prompt. Shutdown
+    // and account changes must still tear down the old session directly.
+    const dialog: { confirm?: () => void; close(): void; } = {
+        close() { if (session === managerSession && managerKey) closeManager(); }
+    };
+    const requestClose = () => (dialog.confirm ?? dialog.close)();
+    const key: string = openModal(props => React.createElement(Manager, {
+        modalProps: { ...props, onClose: requestClose }, model, dialog
+    }), {
+        onCloseRequest: requestClose,
         onCloseCallback() {
             if (managerSession !== session) return;
             setManagerKey();
@@ -463,7 +485,13 @@ function saveDefault(t: Tile) {
     feedback("Saved display, position, size and pin for this video.");
 }
 
+function canReturn(tiles: Tile[]) {
+    return returnTargets(tiles).some(t => pending.has(t.key) || getWindow(t));
+}
+
 const model = {
+    get canReturn() { return canReturn(visibleTiles); },
+    opening: (t: Tile) => pending.has(t.key),
     releasePage, checkUpdates, beginDrag, endDrag, finishDrag, slideLevel,
     diagnosticReport() {
         const tiles = watched(), windows = tiles.map(getWindow);
@@ -512,7 +540,8 @@ const model = {
     get mixing() { return !!temporary; },
     get channelCount() { return mixer.size; },
     ...volumeControls,
-    saveDefault, savePreset, applyPreset, run, currentSlots, template, sameArea, scaleArea, displayFor, exportLayout, importLayout,
+    saveDefault, savePreset, applyPreset, run, captureLayout, currentSlots, template, sameArea, scaleArea, displayFor, importLayout,
+    exportLayout: (slots: Slot[]) => exportLayout(slots, monitors()),
     act(action: () => void) {
         if (!enabled || currentAccount() !== account) return;
         safely(action);

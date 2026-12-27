@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// StreamWindows 1.1.2 for Vencord and Equicord. Userplugin for the Electron Discord desktop client.
+// StreamWindows 1.1.3 for Vencord and Equicord. Userplugin for the Electron Discord desktop client.
 
 import definePlugin from "@utils/types";
 import { ApplicationStreamingStore, ChannelRTCStore, PopoutWindowStore, React, SelectedChannelStore, UserStore } from "@webpack/common";
 
 import { onChange, onKey, openManager, patch, queueAutoOpen, resume, startController, stopController } from "./controller";
 import { settings } from "./profiles";
-import { enabled, scheduleSync } from "./runtime";
+import { enabled } from "./runtime";
+import { onPopoutRequest, onWindowChange } from "./windows";
 
 export default definePlugin({
     name: "StreamWindows",
@@ -20,6 +21,9 @@ export default definePlugin({
     }, "Open Stream Manager"),
     contextMenus: { "stream-context": patch, "user-context": patch },
     flux: {
+        CALL_TILE_POPOUT_WINDOW_OPEN({ channelId, participantId }: { channelId: string; participantId: string; }) {
+            if (enabled) onPopoutRequest(channelId, participantId);
+        },
         STREAM_WATCH({ streamKey }: { streamKey: string; }) {
             if (enabled && settings.store.autoOpen && streamKey) queueAutoOpen(streamKey);
         }
@@ -30,7 +34,7 @@ export default definePlugin({
         ChannelRTCStore?.addChangeListener?.(onChange);
         ApplicationStreamingStore?.addChangeListener?.(onChange);
         SelectedChannelStore?.addChangeListener?.(onChange);
-        PopoutWindowStore?.addChangeListener?.(scheduleSync);
+        PopoutWindowStore?.addChangeListener?.(onWindowChange);
         window.addEventListener("keydown", onKey, true);
         window.addEventListener("online", resume);
         window.addEventListener("pageshow", resume);
@@ -40,7 +44,7 @@ export default definePlugin({
         ChannelRTCStore?.removeChangeListener?.(onChange);
         ApplicationStreamingStore?.removeChangeListener?.(onChange);
         SelectedChannelStore?.removeChangeListener?.(onChange);
-        PopoutWindowStore?.removeChangeListener?.(scheduleSync);
+        PopoutWindowStore?.removeChangeListener?.(onWindowChange);
         window.removeEventListener("keydown", onKey, true);
         window.removeEventListener("online", resume);
         window.removeEventListener("pageshow", resume);
