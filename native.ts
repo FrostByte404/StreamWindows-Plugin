@@ -54,7 +54,7 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[]) {
         if (win) windows.push({ key, id: win.id, full: win.isFullScreen() });
     }
     return {
-        build: "SW_NATIVE_113_RELEASE",
+        build: "SW_NATIVE_114_RELEASE",
         displays: screen.getAllDisplays().map(({ id, workArea: a }) => ({
             id, left: a.x, top: a.y, width: a.width, height: a.height
         })),

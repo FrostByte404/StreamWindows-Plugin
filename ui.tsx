@@ -500,7 +500,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.1.3" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.1.4" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>
@@ -619,7 +619,7 @@ export function Manager({ model, modalProps, dialog }: ManagerProps) {
                             : !model.health.length && <p>Loading settings…</p>}
                     </ErrorBoundary>
                 </section>
-                <footer role="status">{model.status || "StreamWindows 1.1.3 · Cameras and screen shares · Settings are saved locally"}</footer>
+                <footer role="status">{model.status || "StreamWindows 1.1.4 · Cameras and screen shares · Settings are saved locally"}</footer>
             </div>
         </Modal>
     );
