@@ -59,12 +59,19 @@ jobs:
               manager=$(node -p "require('./package.json').packageManager")
               [[ "$manager" =~ ^pnpm@[0-9]+\.[0-9]+\.[0-9]+$ ]]
               npm install --global --no-fund --no-audit "$manager"
+              if [[ "$name" == Equicord && "$manager" == pnpm@12.* ]]; then
+                # Equicord's lockfile can lag its packageManager pin. We manage
+                # pnpm here, so verify that binary and freeze the project dependencies.
+                export pnpm_config_pm_on_fail=ignore
+                [[ "pnpm@$(pnpm --version)" == "$manager" ]]
+              fi
               pnpm install --frozen-lockfile
               if [[ "$name" == Equicord ]]; then
                 pnpm build --dev
               else
                 pnpm build
               fi
+              git diff --exit-code HEAD -- package.json pnpm-lock.yaml pnpm-workspace.yaml
             )
             node .github/check-install.mjs "$client" "$name"
             echo '::endgroup::'
