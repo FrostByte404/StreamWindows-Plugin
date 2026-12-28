@@ -65,7 +65,7 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[]) {
         });
     }
     return {
-        build: "SW_NATIVE_124_RELEASE",
+        build: "SW_NATIVE_125_RELEASE",
         displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
             id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),

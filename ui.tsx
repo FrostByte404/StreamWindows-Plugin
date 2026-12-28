@@ -228,6 +228,7 @@ function Streams({ model: m, design }: Props & { design(): void; }) {
 
 type Draft = { slots: Slot[]; name: string; editing?: Preset; selected?: number; dirty?: boolean; };
 type Design = { draft: Draft | null; edit(draft: Draft | null): void; };
+const noSlotRoom = "No room on this display. Resize or remove a slot first.";
 
 function Editor({ model: m, draft, edit }: Props & { draft: Draft; edit: Design["edit"]; }) {
     const { slots, name, selected = 0 } = draft;
@@ -350,7 +351,7 @@ function Editor({ model: m, draft, edit }: Props & { draft: Draft; edit: Design[
                     const occupied = slots.filter(s => m.displayFor(s.screen, screens) === screen)
                         .map(s => m.scaleArea(s.area, s.screen, screen));
                     const area = m.customSlot(screen, occupied);
-                    if (!area) return m.notify("No room on this display. Resize or remove a slot first.");
+                    if (!area) return m.notify(noSlotRoom);
                     setSlots([...slots, { screen, area, pin: false, owner: "" }], slots.length);
                 }}>Add custom slot</button>
                 {active && <button onClick={() => {
@@ -587,7 +588,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.2.4" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.2.5" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>
@@ -667,9 +668,18 @@ type ManagerProps = Props & {
 };
 export function Manager({ model, modalProps, dialog }: ManagerProps) {
     useModel(model);
-    const [page, select] = useState<Page>("Streams");
-    const [draft, edit] = useState<Draft | null>(null);
+    const [page, setPage] = useState<Page>("Streams");
+    const [draft, setDraft] = useState<Draft | null>(null);
     const [discard, askDiscard] = useState(false);
+    function select(next: Page) {
+        if (next !== page && model.status === noSlotRoom) model.clearStatus();
+        setPage(next);
+    }
+    function edit(next: Draft | null) {
+        if (model.status === noSlotRoom && (!next || next.slots !== draft?.slots || next.selected !== draft?.selected))
+            model.clearStatus();
+        setDraft(next);
+    }
     React.useEffect(() => {
         if (!draft?.dirty) return;
         dialog.confirm = () => askDiscard(true);

@@ -221,20 +221,21 @@ function applyPreset(p: Preset) {
         account === currentAccount() && channel === voiceChannel();
     const success = "Applied " + p.name + ". Auto-tile is off.";
     let remaining = matches.size, failed = 0;
+    let lastResult: string | undefined;
     clearStatus();
     const request = {
         current,
         recheck() {
             remaining++;
-            if (status === success) clearStatus();
+            if (status === lastResult) clearStatus();
         },
         complete(placed: boolean) {
             if (!current()) return;
             if (!placed) failed++;
-            // Leave feedback from a newer command alone.
+            // Only revise this Apply's own result, including an earlier failure count.
             if (--remaining || status) return;
-            if (failed) feedback("Could not place " + failed + " of " + matches.size + " windows. Check displays and try again.");
-            else feedback(success);
+            lastResult = failed ? "Could not place " + failed + " of " + matches.size + " windows. Check displays and try again." : success;
+            feedback(lastResult);
         }
     };
     for (const [key, plan] of planned) if (plan.request) planned.delete(key);
@@ -553,7 +554,7 @@ const model = {
     get status() { return readOnly ? "Local storage unavailable. Changes are temporary." : status; },
     get overlays() { return Array.from(tracked.values()); },
     get log() { return log; },
-    labels, defaults, keyLabel, binding, changeSetting, notify: feedback, openManager,
+    labels, defaults, keyLabel, binding, changeSetting, notify: feedback, clearStatus, openManager,
     watched, detached, getWindow, liveDocument, titleFor, slotOwner, bounds, windowArea, minimized, movable, layoutAvailability, isPinned, setPin, fullscreen, fullScreen,
     expanded: (w: Window) => expanded.has(w),
     borderlessCSS, fullscreenCSS: bar + " { display: none !important; }", grip, monitors, detectDisplays, moveToDisplay, changeLevel, mute, saveLevel, mixMode,
@@ -576,8 +577,10 @@ const model = {
         persist();
     },
     remove(preset: Preset) {
+        if (!profile.presets.includes(preset)) return feedback("Layout no longer exists.");
         profile.presets = profile.presets.filter(p => p !== preset);
         persist();
+        feedback("Layout deleted.");
     },
     resetKeys() {
         profile.keys = { ...defaults };

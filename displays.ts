@@ -268,24 +268,25 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         return scale < 1 && actual.width < cell.width && actual.height < cell.height &&
             (scaled(width, height) || scaled(cell.width, cell.height));
     }
-    function check(remaining: number, viewport?: Viewport, retryScan = true) {
+    function readPlacement(read: (actual?: Area) => void, retryScan = true) {
         if (!current()) return;
         const state = nativeWindows.get(w);
-        if (!state?.area) return measure(remaining, viewport);
+        if (!state?.area) return read(bounds(w));
         // A frameless renderer can report a perfect fit when the actual
         // window is inset. Verify the owned window before any correction.
         void scanDesktop(true).then(ok => {
             if (!current()) return;
-            if (nativeWindows.get(w)?.id !== state.id) return finish(false);
+            if (nativeWindows.get(w)?.id !== state.id) return read();
             // A pin reply can invalidate the in-flight desktop snapshot.
-            if (!ok && retryScan && desktopAreas) return check(remaining, viewport, false);
-            if (!ok) return finish(false);
-            safely(() => measure(remaining, viewport));
+            if (!ok && retryScan && desktopAreas) return readPlacement(read, false);
+            safely(() => read(ok ? bounds(w) : undefined));
         });
     }
-    function measure(remaining: number, viewport?: Viewport) {
+    function check(remaining: number, viewport?: Viewport) {
+        readPlacement(actual => actual ? measure(actual, remaining, viewport) : finish(false));
+    }
+    function measure(actual: Area, remaining: number, viewport?: Viewport) {
         if (!movable(w) || (id != null && !desktopAreas?.includes(screen))) return finish(false);
-        const actual = bounds(w);
         const display = windowArea(w);
         // Windows may clamp a renderer move to the current monitor *after*
         // moveTo returns. Only retry an ignored move or that exact clamp.
@@ -345,19 +346,29 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
             const state = positions.get(w);
             if (request && state) {
                 const expires = Date.now() + frameGrace;
-                state.verify = () => {
+                state.verify = function verify() {
                     const active = Date.now() <= expires && current() && movable(w);
                     const next = active && bounds(w);
                     if (next && sameArea(cell, next)) return;
                     state.verify = undefined;
                     if (!next) return;
-                    // Recheck before snap or aspect handling replaces the
-                    // baseline. A shrink after settling never gets a retry.
-                    const shrank = next.left === cell.left && next.top === cell.top &&
-                        (next.width < cell.width || next.height < cell.height);
-                    if (!shrank && (corrected || !frameGrew(next, viewport))) return;
-                    request.recheck();
-                    check(0, viewport);
+                    // A resize can expose Chromium's invisible margins until the
+                    // next snapshot. Compare origins in the same coordinate space.
+                    readPlacement(rect => {
+                        if (rect && sameArea(cell, rect)) {
+                            state.verify = verify;
+                            return;
+                        }
+                        if (rect && !movable(w)) return;
+                        if (!rect || (rect.left === cell.left && rect.top === cell.top &&
+                            (rect.width < cell.width || rect.height < cell.height))) {
+                            request.recheck();
+                            return finish(false);
+                        }
+                        if (corrected || !frameGrew(rect, viewport)) return;
+                        request.recheck();
+                        measure(rect, 0, viewport);
+                    });
                 };
             }
             return finish(true);
