@@ -3,13 +3,13 @@
 import * as DataStore from "@api/DataStore";
 
 import { health, trace } from "./diagnostics";
-import { activeDisplayList, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, nativeWindows, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop } from "./displays";
+import { activeDisplayList, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, nativeWindows, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop, setPin } from "./displays";
 import { attachBorderless, fullscreen, releaseFullscreen } from "./fullscreen";
 import { type Area, focusAreas, grid, sameArea, slotOwner, type Tile, valid } from "./layout";
 import { account, currentAccount, generation, profile, ready, settings } from "./profiles";
 import { enabled, invalidate, later, managerKey, notify, resetPulse, safely, scheduleSync, timers } from "./runtime";
 import { voiceChannel, watched } from "./video";
-import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, liveDocument, participant, pending, pinned, planned, poppedOut, setPin, titleVisible, tracked, workArea } from "./windowState";
+import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, liveDocument, participant, pending, pinned, planned, poppedOut, titleVisible, tracked, workArea } from "./windowState";
 
 let layoutTimer: number | undefined;
 
@@ -175,7 +175,10 @@ export function trackWindows(tiles: Tile[]) {
 
 export function releaseWindows() {
     unmountedWindows.clear();
-    for (const item of tracked.values()) safely(item.dispose);
+    for (const item of tracked.values()) {
+        positions.delete(item.w);
+        safely(item.dispose);
+    }
     tracked.clear();
 }
 

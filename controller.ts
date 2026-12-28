@@ -5,7 +5,7 @@ import { closeModal, Menu, openModal, React, ReactDOM } from "@webpack/common";
 
 import { beginDrag, changeLevel, clearAudio, endDrag, mixer, mixMode, mute, needsAudioPolling, resetAudioLookup, saveLevel, slideLevel, syncAudio, temporary, volumeControls } from "./audio";
 import { checking, checkUpdates, diagnosticReport, health, log, missing, releasePage, stopDiagnostics, trace, updateStatus } from "./diagnostics";
-import { activeDisplayList, adjust, checkFocus, delayedWindows, desktopAreas, detectDisplays, endFocus, expanded, focusMode, focusView, fullScreen, minimized, monitors, movable, moveToDisplay, place, positions, putSlot, resetDisplays, scanDesktop, snapshot, updateDisplays } from "./displays";
+import { activeDisplayList, adjust, checkFocus, delayedWindows, desktopAreas, detectDisplays, endFocus, expanded, focusMode, focusView, fullScreen, isPinned, minimized, monitors, movable, moveToDisplay, place, positions, putSlot, resetDisplays, scanDesktop, setPin, snapshot, updateDisplays } from "./displays";
 import { fullscreen } from "./fullscreen";
 import { type Area, displayFor, exportLayout, importLayout, matchSlots, sameArea, scaleArea, type Slot, slotOwner, template, type Tile, valid } from "./layout";
 import { checkLayers, clearLayers, inlineHosts, inlineObserver, scanInline, stopInline, syncInline, syncLayers } from "./overlays";
@@ -14,7 +14,7 @@ import { clearStatus, clearTimers, disableRuntime, enabled, failures, feedback, 
 import { binding, handleShortcut } from "./shortcuts";
 import { Manager } from "./ui";
 import { cameraGapUntil, incompleteCameras, reconnecting, resetVideo, titleFor, voiceChannel, watched } from "./video";
-import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, isPinned, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, setPin, storedWindow, tracked, workArea } from "./windowState";
+import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, storedWindow, tracked, workArea } from "./windowState";
 import { cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, layoutAvailability, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
 
 function run(command: Command, selected?: Tile) {
@@ -219,17 +219,22 @@ function applyPreset(p: Preset) {
     const serial = ++layoutSerial, session = generation, channel = voiceChannel();
     const current = () => enabled && serial === layoutSerial && session === generation &&
         account === currentAccount() && channel === voiceChannel();
+    const success = "Applied " + p.name + ". Auto-tile is off.";
     let remaining = matches.size, failed = 0;
     clearStatus();
     const request = {
         current,
+        recheck() {
+            remaining++;
+            if (status === success) clearStatus();
+        },
         complete(placed: boolean) {
             if (!current()) return;
             if (!placed) failed++;
             // Leave feedback from a newer command alone.
             if (--remaining || status) return;
             if (failed) feedback("Could not place " + failed + " of " + matches.size + " windows. Check displays and try again.");
-            else feedback("Applied " + p.name + ". Auto-tile is off.");
+            else feedback(success);
         }
     };
     for (const [key, plan] of planned) if (plan.request) planned.delete(key);
@@ -304,6 +309,7 @@ function publish(tiles: Tile[], windows: Map<string, Window | undefined>, force 
     const next: unknown[] = [health().join(","), voiceChannel()];
     for (const t of tiles) {
         const w = windows.get(t.key);
+        if (w) positions.get(w)?.verify?.();
         const outside = !!w || pending.has(t.key) || poppedOut(t);
         if (!outside) {
             ids.add(t.participantId);

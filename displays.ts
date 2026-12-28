@@ -5,7 +5,7 @@ import { type Area, constrain, correctedSize, displayFor, focusAreas, sameArea, 
 import { generation, profile } from "./profiles";
 import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
 import { watched } from "./video";
-import { bar, bounds, desktop, type DesktopWindow, getWindow, isPinned, type LayoutRequest, liveDocument, returning, setPin, titleVisible, tracked, workArea } from "./windowState";
+import { bar, bounds, desktop, type DesktopWindow, getWindow, type LayoutRequest, liveDocument, pinned, requestPin, returning, storePin, titleVisible, tracked, workArea } from "./windowState";
 
 const displayIds = new WeakMap<Area, number>();
 export const nativeWindows = new WeakMap<Window, DesktopWindow>();
@@ -58,7 +58,7 @@ async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial:
             const { w } = entry;
             if (tracked.get(key) !== entry || transitioning.has(w)) continue;
             const before = nativeWindows.get(w), after = states.get(key);
-            if (before?.full !== after?.full) changed = true;
+            if (before?.full !== after?.full || before?.pinned !== after?.pinned) changed = true;
             if (after) nativeWindows.set(w, { ...after });
             else nativeWindows.delete(w);
             if (!after?.full || before?.id !== after.id) nativeOwned.delete(w);
@@ -76,6 +76,53 @@ async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial:
         return false;
     }
 }
+// Discord can publish a stale pin flag or drop the action entirely. Use one
+// state for cards, portals and saved slots, keyed by the actual popout.
+const pinRequests = new WeakMap<Window, { value: boolean; session: number; doc?: Document; }>();
+export function isPinned(t: Tile) {
+    const w = getWindow(t);
+    const pending = w && pinRequests.get(w);
+    if (w && pending?.session === generation && pending.doc === liveDocument(w)) return pending.value;
+    return (w && nativeWindows.get(w)?.pinned) ?? storePin(t) ?? pinned.get(t.key) ?? false;
+}
+export function setPin(t: Tile, value: boolean) {
+    const w = getWindow(t);
+    if (!w) return;
+    const request = { value, session: generation, doc: liveDocument(w) };
+    const current = () => enabled && request.session === generation && pinRequests.get(w) === request &&
+        getWindow(t) === w && liveDocument(w) === request.doc;
+    const before = isPinned(t);
+    pinRequests.set(w, request);
+    pinned.set(t.key, value);
+    const sent = requestPin(t, value);
+    invalidate();
+    // Allow Discord to finish first, including when the document is still
+    // mounting. The helper only writes if the owned window disagrees.
+    const confirm = async () => {
+        if (!current()) return;
+        const api = desktop();
+        if (api?.pin && !nativeWindows.has(w)) await scanDesktop(true);
+        if (!current()) return;
+        const target = nativeWindows.get(w);
+        let actual: boolean | undefined;
+        if (api?.pin && target?.key === t.key) {
+            try { actual = await api.pin(t.key, target.id, value); }
+            catch { trace("Could not verify the pin on this window"); }
+            if (!current()) return;
+            const latest = nativeWindows.get(w);
+            if (latest?.id === target.id && typeof actual === "boolean") {
+                invalidateScan();
+                latest.pinned = actual;
+            } else actual = latest?.pinned ?? storePin(t) ?? before;
+        } else actual = storePin(t) ?? (sent ? value : before);
+        pinRequests.delete(w);
+        pinned.set(t.key, actual);
+        if (actual !== value) feedback("Could not change the pin on this window.");
+        invalidate();
+    };
+    later(() => void confirm(), 200);
+}
+
 async function desktopMove(w: Window, id: number, current: () => boolean) {
     const api = desktop();
     if (!api) return false;
@@ -158,8 +205,8 @@ export function place(w: Window, a: Area) {
 export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutRequest) {
     const doc = liveDocument(w), session = generation;
     let before = bounds(w), target = { ...cell };
-    const id = displayIds.get(screen);
-    let canCross = id != null && !sameArea(screen, workArea(w.screen));
+    const id = displayIds.get(screen), origin = workArea(w.screen);
+    let canCross = id != null && !sameArea(screen, origin);
     let corrected = false;
     const finish = (ok: boolean) => request?.complete(ok);
     const current = () => enabled && generation === session && placements.get(w) === target &&
@@ -175,23 +222,27 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
     // resizeTo and moveTo can commit independently. Wait for a stable
     // measurement, then compensate once. Never chase a subsequent drag.
     let last = bounds(w);
-    function check(remaining: number) {
+    const frameGrace = 5000, correctionPoll = 500;
+    type Viewport = Pick<Area, "width" | "height">;
+    // A late frame grows the outside without growing the content. Its
+    // inset can also shrink the viewport by a few pixels.
+    function frameGrew(actual: Area, client: Viewport = cell) {
+        return actual.width >= cell.width && actual.height >= cell.height &&
+            (actual.width > cell.width || actual.height > cell.height) &&
+            w.innerWidth <= client.width && w.innerHeight <= client.height;
+    }
+    function check(remaining: number, viewport?: Viewport) {
         if (!current()) return;
         if (!movable(w) || (id != null && !desktopAreas?.includes(screen))) return finish(false);
         const actual = bounds(w);
-        const here = sameArea(screen, workArea(w.screen));
-        // An initial content-size acknowledgement can precede the outer
-        // frame by nearly a second. Verify again after the same settling
-        // interval used for a pending resize, including after correction.
-        if (remaining === 6 && here && sameArea(target, actual) &&
-            (before.width !== target.width || before.height !== target.height))
-            return void later(() => check(0), 900);
-        if (here && sameArea(cell, actual)) return finish(true);
-
-        if (!here) {
-            // Some renderers ignore cross-monitor moveTo. The authenticated
-            // helper accepts only a display ID. Finish the slot locally.
-            if (!canCross || id == null || actual.left !== last.left || actual.top !== last.top)
+        const display = workArea(w.screen);
+        // Windows may clamp a renderer move to the current monitor *after*
+        // moveTo returns. Only retry an ignored move or that exact clamp.
+        const edge = constrain({ ...actual, left: cell.left, top: cell.top }, display);
+        const clamped = actual.left === edge.left && actual.top === edge.top;
+        if (!sameArea(screen, display)) {
+            if (!canCross || id == null || !sameArea(display, origin) ||
+                (!clamped && (actual.left !== last.left || actual.top !== last.top)))
                 return finish(false);
             canCross = false;
             void desktopMove(w, id, () => current() && !!desktopAreas?.includes(screen)).then(moved => {
@@ -206,19 +257,59 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         }
 
         canCross = false;
+        // A move or another Apply can reuse the provisional bounds from a
+        // previous resize. Verify them even if this send only moved the window.
+        if (!viewport && sameArea(target, actual)) {
+            const client = { width: w.innerWidth, height: w.innerHeight };
+            const settle = 1300;
+            last = actual;
+            positions.set(w, { last, settleUntil: Date.now() + settle });
+            return void later(() => check(corrected ? frameGrace / correctionPoll : 0, client), settle);
+        }
+        if (sameArea(cell, actual)) {
+            // Only Apply has a success message to revalidate. A throttled
+            // renderer may add its frame after the quiet interval. Consume
+            // the first change, leaving automatic tiling free of extra reads.
+            const state = positions.get(w);
+            if (request && viewport && !corrected && state) {
+                const expires = Date.now() + frameGrace;
+                state.verify = () => {
+                    const active = Date.now() <= expires && current() && movable(w);
+                    const next = active && bounds(w);
+                    if (next && sameArea(cell, next)) return;
+                    state.verify = undefined;
+                    if (!next || !frameGrew(next, viewport)) return;
+                    request.recheck();
+                    check(0, viewport);
+                };
+            }
+            return finish(true);
+        }
+        // A correction can be throttled just like the original resize.
+        // Give its provisional content size the same grace period, without
+        // resizing again or treating the smaller bounds as a successful fit.
+        if (corrected && viewport && sameArea(target, actual)) {
+            if (!remaining) return finish(false);
+            return void later(() => check(remaining - 1, viewport), correctionPoll);
+        }
+
+        const frame = frameGrew(actual, viewport);
         const unchangedSize = actual.width === before.width && actual.height === before.height;
         const unchangedOrigin = actual.left === before.left && actual.top === before.top;
         if ((unchangedSize && (actual.width !== cell.width || actual.height !== cell.height))
             || (unchangedOrigin && (actual.left !== cell.left || actual.top !== cell.top))
             || !sameArea(last, actual)) {
-            if (last.left === cell.left && last.top === cell.top && (actual.left !== cell.left || actual.top !== cell.top)) return finish(false);
+            if (last.left === cell.left && last.top === cell.top && (actual.left !== cell.left || actual.top !== cell.top)
+                && !(frame && clamped)) return finish(false);
             if (last.width === cell.width && last.height === cell.height &&
-                (actual.width !== cell.width || actual.height !== cell.height) &&
-                (w.innerWidth !== cell.width || w.innerHeight !== cell.height)) return finish(false);
+                (actual.width !== cell.width || actual.height !== cell.height) && !frame) return finish(false);
             last = actual;
             if (remaining) return void later(() => check(remaining - 1), 150);
         }
-        const dx = cell.left - actual.left, dy = cell.top - actual.top;
+        // Once the frame fits, a clamped right or bottom edge no longer
+        // needs a positional offset as well.
+        const dx = clamped && frame ? 0 : cell.left - actual.left;
+        const dy = clamped && frame ? 0 : cell.top - actual.top;
         const dw = cell.width - actual.width, dh = cell.height - actual.height;
         if (corrected || Math.abs(dx) > 24 || Math.abs(dy) > 48 || Math.abs(dw) > 32 || Math.abs(dh) > 64)
             return finish(false);
@@ -427,7 +518,7 @@ export function checkFocus(tiles: Tile[]) {
 }
 
 // Wait for movement to settle. Never fight a drag, a tile operation or fullscreen.
-export const positions = new WeakMap<Window, { last: Area; before?: Area; settleUntil?: number; }>();
+export const positions = new WeakMap<Window, { last: Area; before?: Area; settleUntil?: number; verify?: () => void; }>();
 export function adjust(w: Window, areas: Map<Window, Area>) {
     if (focusView?.originals.has(w)) { positions.delete(w); return; }
     const a = areas.get(w)!, s = workArea(w.screen), prev = positions.get(w);

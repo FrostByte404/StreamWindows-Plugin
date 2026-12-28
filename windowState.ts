@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { ChannelRTCStore, FluxDispatcher, PopoutWindowStore } from "@webpack/common";
+import { ChannelRTCStore, FluxDispatcher, PopoutActions, PopoutWindowStore } from "@webpack/common";
 
 import { type Area, type Slot, type Tile } from "./layout";
-import { fault, invalidate } from "./runtime";
+import { fault } from "./runtime";
 
 export const bar = '[data-popout-root] :is([class^="popout_"],[class*=" popout_"]) > :is([class^="titleBar_"],[class*=" titleBar_"])';
 export const grip = "vc-stream-windows-grip";
@@ -63,10 +63,11 @@ export function workArea(s: Screen): Area {
 }
 // Vencord and Equicord expose userplugin native methods through the preload.
 // Keep IDs in memory only. Portable layouts contain rectangles, never IDs.
-export type DesktopWindow = { key: string; id: number; full: boolean; };
+export type DesktopWindow = { key: string; id: number; full: boolean; pinned?: boolean; };
 type Desktop = {
     snapshot(keys: string[]): Promise<{ displays: (Area & { id: number; })[]; windows: DesktopWindow[]; }>;
     move(key: string, id: number, display: number): Promise<boolean>;
+    pin?(key: string, id: number, value: boolean): Promise<boolean>;
     fullscreen(key: string, id: number, full: boolean): Promise<boolean | { full: boolean; changed: boolean; }>;
     detach?(): Promise<void>;
 };
@@ -127,19 +128,25 @@ export const firstBounds = new WeakMap<Window, Area>();
 
 export const pinned = new Map<string, boolean>();
 
-export function isPinned(t: Tile) {
+export function storePin(t: Tile) {
     const store = PopoutWindowStore as unknown as { isAlwaysOnTop?(key: string): boolean; };
-    return PopoutWindowStore.getIsAlwaysOnTop?.(t.key) ?? store.isAlwaysOnTop?.(t.key) ?? pinned.get(t.key) ?? false;
+    try { return PopoutWindowStore.getIsAlwaysOnTop?.(t.key) ?? store.isAlwaysOnTop?.(t.key); }
+    catch { return undefined; }
 }
-export function setPin(t: Tile, value: boolean) {
-    if (!getWindow(t)) return;
-    dispatch("POPOUT_WINDOW_SET_ALWAYS_ON_TOP", { key: t.key, alwaysOnTop: value });
-    pinned.set(t.key, value);
-    invalidate();
+export function requestPin(t: Tile, value: boolean) {
+    try {
+        if (typeof PopoutActions !== "undefined" && PopoutActions?.setAlwaysOnTop) {
+            PopoutActions.setAlwaysOnTop(t.key, value);
+            return true;
+        }
+        if (!FluxDispatcher?.dispatch) return false;
+        dispatch("POPOUT_WINDOW_SET_ALWAYS_ON_TOP", { key: t.key, alwaysOnTop: value });
+        return true;
+    } catch { return false; } // The desktop helper can still pin this popout.
 }
 
 // Completion belongs to this particular Apply, never to a persisted slot.
-export type LayoutRequest = { current(): boolean; complete(placed: boolean): void; };
+export type LayoutRequest = { current(): boolean; recheck(): void; complete(placed: boolean): void; };
 export const planned = new Map<string, { slot: Slot; request?: LayoutRequest; }>();
 export const initialized = new WeakSet<Window>();
 
