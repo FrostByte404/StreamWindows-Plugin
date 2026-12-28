@@ -2,11 +2,11 @@
 
 Open Discord screen shares and cameras in separate windows, tile them across displays and save layouts for your next call.
 
-This is the **unofficial user plugin** for Discord desktop. Both clients use the same repository and [stable StreamWindows releases](https://github.com/FrostByte404/StreamWindows/releases/latest). Choose one installation method. Avoid adding a second copy if StreamWindows is already installed.
+This is the **unofficial user plugin** for Discord desktop on Windows. Both clients use the same repository and [stable StreamWindows releases](https://github.com/FrostByte404/StreamWindows/releases/latest). Choose one installation method. Avoid adding a second copy if StreamWindows is already installed.
 
 | Your setup | Install method |
 | --- | --- |
-| Regular Vencord or Equicord | [Windows or Mac installer](https://github.com/FrostByte404/StreamWindows#download) |
+| Regular Vencord or Equicord | [Windows installer](https://github.com/FrostByte404/StreamWindows#download) |
 | Vencord built from source | [Clone the plugin directly](#vencord-from-source) or use [nin0’s optional installer](#install-with-userplugininstaller) if you already have it |
 | Equicord development build | [Use the bundled UserPluginInstaller](#install-with-userplugininstaller) |
 
@@ -22,7 +22,7 @@ You need Git and pnpm. [Equicord development builds](https://docs.equicord.org/i
    ```
 
 3. Select **Install**. Review the repository and the native code warning before confirming. The [Electron helper](native.ts) identifies stream popouts, lists displays, moves windows and controls fullscreen.
-4. Let your client rebuild, then fully restart Discord and enable **StreamWindows**. Move over a watched video and click the split-window button. The default shortcut is **Ctrl + Alt + M** on Windows or **Control + Command + M** on Mac.
+4. Let your client rebuild, then fully restart Discord and enable **StreamWindows**. Move over a watched video and click the split-window button. The default shortcut is **Ctrl + Alt + M**.
 
 ## Vencord from source
 
