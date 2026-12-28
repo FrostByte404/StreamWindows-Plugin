@@ -133,9 +133,13 @@ export async function detectDisplays() {
     invalidate();
     feedback("Only screens currently in use are visible. Drag a popout to another screen or restart Discord after rebuilding.");
 }
+export function minimized(w: Window, doc = liveDocument(w)) {
+    // Windows can report its offscreen placeholder before visibility changes.
+    return !!doc && (doc.hidden || w.screenX <= -30000 || w.screenY <= -30000);
+}
 export function movable(w: Window) {
     const doc = liveDocument(w);
-    return !!doc && !fullScreen(w) && !transitioning.has(w) && !expanded.has(w) && !doc.hidden && w.screenX > -30000 && w.screenY > -30000;
+    return !!doc && !fullScreen(w) && !transitioning.has(w) && !expanded.has(w) && !minimized(w, doc);
 }
 // A resize can be asynchronous. The OS may also add a frame or round the
 // request to physical pixels, so the observed bounds need not equal a.

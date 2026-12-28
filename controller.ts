@@ -5,7 +5,7 @@ import { closeModal, Menu, openModal, React, ReactDOM } from "@webpack/common";
 
 import { beginDrag, changeLevel, clearAudio, endDrag, mixer, mixMode, mute, needsAudioPolling, resetAudioLookup, saveLevel, slideLevel, syncAudio, temporary, volumeControls } from "./audio";
 import { checking, checkUpdates, diagnosticReport, health, log, missing, releasePage, stopDiagnostics, trace, updateStatus } from "./diagnostics";
-import { activeDisplayList, adjust, checkFocus, delayedWindows, desktopAreas, detectDisplays, endFocus, expanded, focusMode, focusView, fullScreen, monitors, movable, moveToDisplay, place, positions, putSlot, resetDisplays, scanDesktop, snapshot, updateDisplays } from "./displays";
+import { activeDisplayList, adjust, checkFocus, delayedWindows, desktopAreas, detectDisplays, endFocus, expanded, focusMode, focusView, fullScreen, minimized, monitors, movable, moveToDisplay, place, positions, putSlot, resetDisplays, scanDesktop, snapshot, updateDisplays } from "./displays";
 import { fullscreen } from "./fullscreen";
 import { type Area, displayFor, exportLayout, importLayout, matchSlots, sameArea, scaleArea, type Slot, slotOwner, template, type Tile, valid } from "./layout";
 import { checkLayers, clearLayers, inlineHosts, inlineObserver, scanInline, stopInline, syncInline, syncLayers } from "./overlays";
@@ -530,7 +530,7 @@ const model = {
     get overlays() { return Array.from(tracked.values()); },
     get log() { return log; },
     labels, defaults, keyLabel, binding, changeSetting, notify: feedback, openManager,
-    watched, detached, getWindow, liveDocument, titleFor, slotOwner, workArea, movable, layoutAvailability, isPinned, setPin, fullscreen, fullScreen,
+    watched, detached, getWindow, liveDocument, titleFor, slotOwner, workArea, minimized, movable, layoutAvailability, isPinned, setPin, fullscreen, fullScreen,
     expanded: (w: Window) => expanded.has(w),
     borderlessCSS, fullscreenCSS: bar + " { display: none !important; }", grip, monitors, detectDisplays, moveToDisplay, changeLevel, mute, saveLevel, mixMode,
     focusMode, endFocus,

@@ -121,8 +121,8 @@ type CardProps = StreamProps & { w?: Window; screens: Area[]; display?: Area; si
 function StreamCard({ tile, model: m, w, screens, display, single, canFocus }: CardProps) {
     const name = m.titleFor(m.slotOwner(tile));
     const focused = m.focused === tile.key;
-    const position = w ? (m.fullScreen(w) ? "Fullscreen" : w.outerWidth + " × " + w.outerHeight)
-        : m.detached(tile) ? "Opening…" : "In call";
+    const position = !w ? (m.detached(tile) ? "Opening…" : "In call")
+        : m.fullScreen(w) ? "Fullscreen" : m.minimized(w) ? "Minimized" : w.outerWidth + " × " + w.outerHeight;
     const title = tile.camera ? name.replace(/ · Camera$/, "") : name;
     return (
         <div className="vc-sw-card vc-sw-video" role="group" aria-label={name}>
@@ -133,7 +133,7 @@ function StreamCard({ tile, model: m, w, screens, display, single, canFocus }: C
                 </div>
                 {w ? <>
                     <select className="vc-sw-display" aria-label={"Move " + name + " to display"} value=""
-                        disabled={m.fullScreen(w) || m.expanded(w)}
+                        disabled={!m.movable(w)}
                         onChange={e => {
                             const value = e.currentTarget.value;
                             if (value === "detect") return void m.detectDisplays();
@@ -176,7 +176,7 @@ function Card(props: CardProps) {
     const owner = m.slotOwner(t);
     return React.useMemo(() => <StreamCard {...props} />, [
         t.key, owner, m.titleFor(owner), w, w?.outerWidth, w?.outerHeight, props.display, screens, single,
-        w && m.fullScreen(w), w && m.expanded(w), w && m.isPinned(t), props.canFocus,
+        w && m.fullScreen(w), w && m.expanded(w), w && m.minimized(w), w && m.movable(w), w && m.isPinned(t), props.canFocus,
         !w && m.detached(t), !w && m.opening(t), m.focused === t.key, m.profile.friends.some(s => s.owner === owner),
         m.options.audio, m.level(t), m.solo === t.key, m.mixing, m.channelCount
     ]);
@@ -240,7 +240,8 @@ function Editor({ model: m, draft, edit }: Props & { draft: Draft; edit: Design[
     const screens = m.monitors(m.visibleTiles.map(m.getWindow));
     const active = slots[selected];
     const controls = React.useRef<HTMLDivElement>(null);
-    const reveal = () => controls.current?.scrollIntoView?.({ block: "nearest" });
+    // Chromium can return a Promise here. React expects a cleanup function or nothing.
+    const reveal = () => { controls.current?.scrollIntoView?.({ block: "nearest" }); };
     React.useEffect(reveal, [selected, slots.length]);
     const watched = tiles.map(m.slotOwner);
     const owners = [...new Set([...watched, ...slots.map(s => s.owner).filter(Boolean)])];
@@ -582,7 +583,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.2.0" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.2.1" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>
