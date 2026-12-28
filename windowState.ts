@@ -138,7 +138,9 @@ export function setPin(t: Tile, value: boolean) {
     invalidate();
 }
 
-export const planned = new Map<string, Slot>();
+// Completion belongs to this particular Apply, never to a persisted slot.
+export type LayoutRequest = { current(): boolean; complete(placed: boolean): void; };
+export const planned = new Map<string, { slot: Slot; request?: LayoutRequest; }>();
 export const initialized = new WeakSet<Window>();
 
 export function clearReturning() { returning = new WeakSet(); }

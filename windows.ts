@@ -3,7 +3,7 @@
 import * as DataStore from "@api/DataStore";
 
 import { health, trace } from "./diagnostics";
-import { activeDisplayList, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, nativeWindows, pendingSizes, place, placements, positions, putSlot, restoreWindow, scanDesktop } from "./displays";
+import { activeDisplayList, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, nativeWindows, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop } from "./displays";
 import { attachBorderless, fullscreen, releaseFullscreen } from "./fullscreen";
 import { type Area, focusAreas, grid, sameArea, slotOwner, type Tile, valid } from "./layout";
 import { account, currentAccount, generation, profile, ready, settings } from "./profiles";
@@ -26,9 +26,9 @@ function watchWindow(tile: Tile, w: Window) {
     const friend = profile.options.profiles ? profile.friends.find(x => x.owner === slotOwner(tile)) : undefined;
     if (custom || (first && friend)) {
         planned.delete(tile.key);
-        const slot = custom ?? friend!;
+        const slot = custom?.slot ?? friend!;
         // Explicit pinning may arrive before or after the popout document mounts.
-        putSlot(tile, !custom && pinned.has(tile.key) ? { ...slot, pin: pinned.get(tile.key)! } : slot, !settings.store.autoTile);
+        putSlot(tile, !custom && pinned.has(tile.key) ? { ...slot, pin: pinned.get(tile.key)! } : slot, !settings.store.autoTile, custom?.request);
     }
     const remember = settings.store.remember && !settings.store.autoTile && !friend;
     let alive = true, historyReady = false;
@@ -203,6 +203,7 @@ type Cancellation = {
 };
 export const cancelledOpens = new Map<string, Cancellation>();
 export function cancelOpening(tile: Tile) {
+    planned.get(tile.key)?.request?.complete(false);
     const cancel = pending.has(tile.key) && !getWindow(tile);
     undoPending(tile);
     if (cancel && tile.channelId === voiceChannel() && currentAccount() === account) {
@@ -255,7 +256,7 @@ export function undoPending(tile: Tile) {
 export function open(tile: Tile, pin: boolean, opened?: (tile: Tile, w: Window) => void) {
     if (detached(tile) || health().length) return;
     cancelledOpens.delete(tile.key);
-    const plannedPin = planned.get(tile.key)?.pin;
+    const plannedPin = planned.get(tile.key)?.slot.pin;
     pending.set(tile.key, tile);
     const failed = () => {
         if (pending.get(tile.key) !== tile) return;
@@ -293,36 +294,6 @@ export function open(tile: Tile, pin: boolean, opened?: (tile: Tile, w: Window) 
         cancelOpening(tile);
         throw error;
     }
-}
-
-function placeTile(w: Window, cell: Area, screen: Area) {
-    const before = bounds(w);
-    if (!place(w, cell)) return false;
-    // resizeTo and moveTo can commit independently. Wait for a stable
-    // measurement, then compensate once. Never chase a subsequent drag.
-    let last = bounds(w);
-    function check(remaining: number) {
-        if (placements.get(w) !== cell || !movable(w) || !sameArea(screen, workArea(w.screen))) return;
-        const actual = bounds(w);
-        if (sameArea(cell, actual)) return;
-        const unchangedSize = actual.width === before.width && actual.height === before.height;
-        const unchangedOrigin = actual.left === before.left && actual.top === before.top;
-        if ((unchangedSize && (actual.width !== cell.width || actual.height !== cell.height))
-            || (unchangedOrigin && (actual.left !== cell.left || actual.top !== cell.top))
-            || !sameArea(last, actual)) {
-            if (last.left === cell.left && last.top === cell.top && (actual.left !== cell.left || actual.top !== cell.top)) return;
-            if (last.width === cell.width && last.height === cell.height && (actual.width !== cell.width || actual.height !== cell.height)) return;
-            last = actual;
-            if (remaining) later(() => check(remaining - 1), 150);
-            return;
-        }
-        const dx = cell.left - actual.left, dy = cell.top - actual.top;
-        const dw = cell.width - actual.width, dh = cell.height - actual.height;
-        if (Math.abs(dx) > 24 || Math.abs(dy) > 48 || Math.abs(dw) > 32 || Math.abs(dh) > 64) return;
-        place(w, { left: cell.left + dx, top: cell.top + dy, width: cell.width + dw, height: cell.height + dh });
-    }
-    later(() => check(6), 200);
-    return true;
 }
 
 function windowGroups(open: (Window | undefined)[]) {

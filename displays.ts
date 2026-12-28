@@ -5,7 +5,7 @@ import { type Area, constrain, correctedSize, displayFor, focusAreas, sameArea, 
 import { generation, profile } from "./profiles";
 import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
 import { watched } from "./video";
-import { bar, bounds, desktop, type DesktopWindow, getWindow, isPinned, liveDocument, returning, setPin, titleVisible, tracked, workArea } from "./windowState";
+import { bar, bounds, desktop, type DesktopWindow, getWindow, isPinned, type LayoutRequest, liveDocument, returning, setPin, titleVisible, tracked, workArea } from "./windowState";
 
 const displayIds = new WeakMap<Area, number>();
 export const nativeWindows = new WeakMap<Window, DesktopWindow>();
@@ -82,18 +82,8 @@ async function desktopMove(w: Window, id: number, current: () => boolean) {
     if (!nativeWindows.has(w)) await scanDesktop(true);
     const target = nativeWindows.get(w);
     if (!target || !current() || !movable(w)) return false;
-    try {
-        if (!await api.move(target.key, target.id, id)) return false;
-        if (current()) {
-            const actual = bounds(w);
-            placements.set(w, actual);
-            positions.set(w, { last: actual, settleUntil: Date.now() + 600 });
-            displaced.delete(w);
-            pendingSizes.delete(w);
-            feedback("Moved stream to the selected display.");
-        }
-        return true;
-    } catch { return false; }
+    try { return await api.move(target.key, target.id, id); }
+    catch { return false; }
 }
 
 type ExtendedWindow = Window & { getScreenDetails?(): Promise<{ screens: Screen[]; }>; };
@@ -163,6 +153,86 @@ export function place(w: Window, a: Area) {
     positions.set(w, { last: bounds(w), settleUntil: Date.now() + 600 });
     return true;
 }
+// A saved slot and a grid cell both describe outer bounds. Keep a fresh
+// placement identity even when the same preset is applied twice in a row.
+export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutRequest) {
+    const doc = liveDocument(w), session = generation;
+    let before = bounds(w), target = { ...cell };
+    const id = displayIds.get(screen);
+    let canCross = id != null && !sameArea(screen, workArea(w.screen));
+    let corrected = false;
+    const finish = (ok: boolean) => request?.complete(ok);
+    const current = () => enabled && generation === session && placements.get(w) === target &&
+        liveDocument(w) === doc && !returning.has(w) && (!request || request.current());
+    function send() {
+        try { return place(w, target); }
+        catch { return canCross && current(); } // A rejected renderer move can still use the display helper.
+    }
+    if (!send()) {
+        finish(false);
+        return false;
+    }
+    // resizeTo and moveTo can commit independently. Wait for a stable
+    // measurement, then compensate once. Never chase a subsequent drag.
+    let last = bounds(w);
+    function check(remaining: number) {
+        if (!current()) return;
+        if (!movable(w) || (id != null && !desktopAreas?.includes(screen))) return finish(false);
+        const actual = bounds(w);
+        const here = sameArea(screen, workArea(w.screen));
+        // An initial content-size acknowledgement can precede the outer
+        // frame by nearly a second. Verify again after the same settling
+        // interval used for a pending resize, including after correction.
+        if (remaining === 6 && here && sameArea(target, actual) &&
+            (before.width !== target.width || before.height !== target.height))
+            return void later(() => check(0), 900);
+        if (here && sameArea(cell, actual)) return finish(true);
+
+        if (!here) {
+            // Some renderers ignore cross-monitor moveTo. The authenticated
+            // helper accepts only a display ID. Finish the slot locally.
+            if (!canCross || id == null || actual.left !== last.left || actual.top !== last.top)
+                return finish(false);
+            canCross = false;
+            void desktopMove(w, id, () => current() && !!desktopAreas?.includes(screen)).then(moved => {
+                if (!current()) return;
+                if (!moved || !desktopAreas?.includes(screen) || !movable(w)) return finish(false);
+                before = bounds(w);
+                if (!send()) return finish(false);
+                last = bounds(w);
+                later(() => check(6), 200);
+            });
+            return;
+        }
+
+        canCross = false;
+        const unchangedSize = actual.width === before.width && actual.height === before.height;
+        const unchangedOrigin = actual.left === before.left && actual.top === before.top;
+        if ((unchangedSize && (actual.width !== cell.width || actual.height !== cell.height))
+            || (unchangedOrigin && (actual.left !== cell.left || actual.top !== cell.top))
+            || !sameArea(last, actual)) {
+            if (last.left === cell.left && last.top === cell.top && (actual.left !== cell.left || actual.top !== cell.top)) return finish(false);
+            if (last.width === cell.width && last.height === cell.height &&
+                (actual.width !== cell.width || actual.height !== cell.height) &&
+                (w.innerWidth !== cell.width || w.innerHeight !== cell.height)) return finish(false);
+            last = actual;
+            if (remaining) return void later(() => check(remaining - 1), 150);
+        }
+        const dx = cell.left - actual.left, dy = cell.top - actual.top;
+        const dw = cell.width - actual.width, dh = cell.height - actual.height;
+        if (corrected || Math.abs(dx) > 24 || Math.abs(dy) > 48 || Math.abs(dw) > 32 || Math.abs(dh) > 64)
+            return finish(false);
+        corrected = true;
+        before = actual;
+        target = { left: cell.left + dx, top: cell.top + dy, width: cell.width + dw, height: cell.height + dh };
+        if (!send()) return finish(false);
+        last = bounds(w);
+        if (request) later(() => check(6), 200);
+    }
+    later(() => check(6), 200);
+    return true;
+}
+
 export function moveToDisplay(w: Window, screen: Area, interactive = false) {
     if (focusView?.originals.has(w)) endFocus();
     const doc = liveDocument(w);
@@ -176,7 +246,15 @@ export function moveToDisplay(w: Window, screen: Area, interactive = false) {
     const id = displayIds.get(screen);
     if (id != null && movable(w)) {
         void desktopMove(w, id, current).then(moved => {
-            if (moved || !current()) return;
+            if (!current()) return;
+            if (moved) {
+                const actual = bounds(w);
+                placements.set(w, actual);
+                positions.set(w, { last: actual, settleUntil: Date.now() + 600 });
+                displaced.delete(w);
+                pendingSizes.delete(w);
+                return feedback("Moved stream to the selected display.");
+            }
             if (!desktopAreas?.includes(screen)) return feedback("Displays changed. Choose the destination again.");
             center();
         });
@@ -221,13 +299,14 @@ export function snapshot(t: Tile): Slot | undefined {
     if (!w || !movable(w) || !valid(bounds(w))) return;
     return { owner: slotOwner(t), area: bounds(w), pin: isPinned(t), screen: workArea(w.screen) };
 }
-export function putSlot(t: Tile, slot: Slot, position = true) {
+export function putSlot(t: Tile, slot: Slot, position = true, request?: LayoutRequest) {
     const w = getWindow(t);
-    if (!w || !valid(slot.area)) return;
+    if (request && !request.current()) return;
+    if (!w || !valid(slot.area)) return request?.complete(false);
     if (position && movable(w)) {
-        if (valid(slot.screen)) positionOnDisplay(w, slot, monitors());
-        else place(w, slot.area);
-    }
+        if (valid(slot.screen)) positionOnDisplay(w, slot, monitors(), request);
+        else placeTile(w, slot.area, workArea(w.screen), request);
+    } else request?.complete(false);
     setPin(t, slot.pin);
 }
 // Keep temporary fallback positions separate from the preferred display.
@@ -236,16 +315,19 @@ export const displaced = new WeakMap<Window, { original: Placement; fallback: Ar
 const recent = new WeakMap<Window, Placement & { topology: Area[]; }>();
 let topology: Area[] | undefined;
 
-function positionOnDisplay(w: Window, original: Placement, screens: Area[]) {
+function positionOnDisplay(w: Window, original: Placement, screens: Area[], request?: LayoutRequest) {
     const { area, screen } = original;
     const target = displayFor(screen, screens);
-    if (target && sameArea(screen, target) && (!activeDisplayList() || titleVisible(area, screens))) place(w, area);
-    else if (target) place(w, scaleArea(area, screen, target));
-    else if (!activeDisplayList() || !screens.length) place(w, area); // Only screens in use are known without permission.
+    if (target) {
+        const exact = sameArea(screen, target) && (!activeDisplayList() || titleVisible(area, screens));
+        placeTile(w, exact ? area : scaleArea(area, screen, target), target, request);
+    }
+    else if (!activeDisplayList() || !screens.length) placeTile(w, area, screen, request);
     else {
         const home = workArea(window.screen);
         const fallback = scaleArea(area, screen, displayFor(home, screens) ?? screens[0]);
         if (place(w, fallback)) displaced.set(w, { original, fallback });
+        request?.complete(false);
     }
 }
 

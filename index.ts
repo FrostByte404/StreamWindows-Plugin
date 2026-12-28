@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// StreamWindows 1.2.1 for Vencord and Equicord. Userplugin for the Electron Discord desktop client.
+// StreamWindows 1.2.2 for Vencord and Equicord. Userplugin for the Electron Discord desktop client.
 
 import definePlugin from "@utils/types";
 import { ApplicationStreamingStore, ChannelRTCStore, PopoutWindowStore, React, SelectedChannelStore, UserStore } from "@webpack/common";

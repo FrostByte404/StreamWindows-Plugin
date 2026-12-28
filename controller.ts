@@ -28,6 +28,7 @@ function run(command: Command, selected?: Tile) {
             } else {
                 automatic.clear();
                 recovery.clear();
+                layoutSerial++;
                 planned.clear();
             }
         }
@@ -208,25 +209,42 @@ function savePreset(name: string, overwrite = false, slots?: Slot[], editing?: P
     return "";
 }
 
+let layoutSerial = 0;
 function applyPreset(p: Preset) {
     const matches = matchSlots(watched(), p.slots);
     if (!matches.size) return feedback("Join a call with a live camera or watch a screen share first.");
     endFocus();
     if (settings.store.autoTile) changeSetting("autoTile", false);
     cancelTiling();
-    let skipped = 0;
+    const serial = ++layoutSerial, session = generation, channel = voiceChannel();
+    const current = () => enabled && serial === layoutSerial && session === generation &&
+        account === currentAccount() && channel === voiceChannel();
+    let remaining = matches.size, failed = 0;
+    clearStatus();
+    const request = {
+        current,
+        complete(placed: boolean) {
+            if (!current()) return;
+            if (!placed) failed++;
+            // Leave feedback from a newer command alone.
+            if (--remaining || status) return;
+            if (failed) feedback("Could not place " + failed + " of " + matches.size + " windows. Check displays and try again.");
+            else feedback("Applied " + p.name + ". Auto-tile is off.");
+        }
+    };
+    for (const [key, plan] of planned) if (plan.request) planned.delete(key);
     for (const [t, slot] of matches) {
         const w = getWindow(t);
         if (w && movable(w)) {
             initialized.add(w);
-            putSlot(t, slot);
+            putSlot(t, slot, true, request);
         }
         else if (!w && (!detached(t) || pending.has(t.key))) {
-            planned.set(t.key, slot);
+            planned.set(t.key, { slot, request });
             if (!pending.has(t.key)) open(t, slot.pin);
-        } else skipped++;
+        } else request.complete(false);
     }
-    feedback("Applied " + p.name + ". Auto-tile is off." + (skipped ? " Skipped " + skipped + " unavailable window(s)." : ""));
+    invalidate();
 }
 
 // Recovery only reopens a popout after Discord resumes the watched share.
@@ -244,7 +262,7 @@ function recover(tiles: Tile[], now: number) {
         } else if (!getWindow(t) && !detached(t)) {
             if (item.interrupted && !pending.has(t.key)) {
                 recovery.delete(owner);
-                planned.set(t.key, item.slot);
+                planned.set(t.key, { slot: item.slot });
                 trace("Restoring a resumed stream");
                 open(t, item.slot.pin);
             } else if (now - item.last > 1500) recovery.delete(owner);
