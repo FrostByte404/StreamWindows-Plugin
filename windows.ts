@@ -5,7 +5,7 @@ import * as DataStore from "@api/DataStore";
 import { health, trace } from "./diagnostics";
 import { activeDisplayList, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, nativeWindows, pendingSizes, place, placements, positions, putSlot, restoreWindow, scanDesktop } from "./displays";
 import { attachBorderless, fullscreen, releaseFullscreen } from "./fullscreen";
-import { type Area, grid, sameArea, slotOwner, type Tile, valid } from "./layout";
+import { type Area, focusAreas, grid, sameArea, slotOwner, type Tile, valid } from "./layout";
 import { account, currentAccount, generation, profile, ready, settings } from "./profiles";
 import { enabled, invalidate, later, managerKey, notify, resetPulse, safely, scheduleSync, timers } from "./runtime";
 import { voiceChannel, watched } from "./video";
@@ -325,21 +325,40 @@ function placeTile(w: Window, cell: Area, screen: Area) {
     return true;
 }
 
-export function tileWindows(tiles: Tile[], quiet = false) {
+function windowGroups(open: (Window | undefined)[]) {
     const groups = new Map<string, { area: Area; windows: Window[]; }>();
-    for (const tile of tiles) {
-        const w = getWindow(tile);
+    for (const w of open) {
         if (!w || !movable(w)) continue;
         const area = workArea(w.screen);
         const id = [area.left, area.top, area.width, area.height].join(",");
         if (!groups.has(id)) groups.set(id, { area, windows: [] });
         groups.get(id)!.windows.push(w);
     }
+    return groups.values();
+}
+
+function tileCells(area: Area, count: number) {
+    if (count < 2) return [];
+    const cells = grid(area, count);
+    return cells.every(valid) ? cells : [];
+}
+
+export function layoutAvailability(open: (Window | undefined)[]) {
+    let canTile = false;
+    const focusable = new Set<Window>();
+    for (const { area, windows } of windowGroups(open)) {
+        if (tileCells(area, windows.length).length) canTile = true;
+        if (focusAreas(area, windows.length).length) {
+            for (const w of windows) focusable.add(w);
+        }
+    }
+    return { canTile, focusable };
+}
+
+export function tileWindows(tiles: Tile[], quiet = false) {
     let moved = 0;
-    for (const { area, windows } of groups.values()) {
-        if (windows.length < 2) continue;
-        const cells = grid(area, windows.length);
-        cells.forEach((cell, i) => {
+    for (const { area, windows } of windowGroups(tiles.map(getWindow))) {
+        tileCells(area, windows.length).forEach((cell, i) => {
             if (placeTile(windows[i], cell, area)) moved++;
         });
     }

@@ -298,7 +298,15 @@ export function endDrag() {
 }
 export function beginDrag(t: Tile) {
     endDrag();
-    if (!t.camera) drag = { tile: t, connection: mixer.get(t.key)?.connection };
+    if (t.camera) return;
+    const current: Drag = { tile: t, connection: mixer.get(t.key)?.connection };
+    drag = current;
+    // A card and a popout can both own a slider for this same stream.
+    return (commit: boolean) => {
+        if (drag !== current) return;
+        try { if (commit) flushDrag(); } finally { endDrag(); }
+        if (!commit && current.level != null) invalidate();
+    };
 }
 function flushDrag() {
     if (!drag || drag.level == null) return;
@@ -306,9 +314,6 @@ function flushDrag() {
     drag.level = undefined;
     if (enabled && account === currentAccount()) changeLevel(tile, level);
     invalidate();
-}
-export function finishDrag() {
-    try { flushDrag(); } finally { endDrag(); }
 }
 export function slideLevel(t: Tile, value: number): void {
     if (!enabled || account !== currentAccount() || t.camera || !Number.isFinite(value)) return;

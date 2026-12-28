@@ -109,9 +109,13 @@ export function monitors(windows?: (Window | undefined)[]) {
         fallbackDisplays = next;
     return fallbackDisplays;
 }
+function reportDisplays(desktop: boolean) {
+    const count = monitors().length;
+    feedback("Detected " + count + (desktop ? " desktop " : " ") + (count === 1 ? "display." : "displays."));
+}
 export async function detectDisplays() {
     const session = generation;
-    if (desktop() && await scanDesktop(true)) return feedback("Detected " + monitors().length + " desktop display(s).");
+    if (desktop() && await scanDesktop(true)) return reportDisplays(true);
     if (!enabled || session !== generation) return;
     try {
         const details = await (window as ExtendedWindow).getScreenDetails?.();
@@ -121,7 +125,7 @@ export async function detectDisplays() {
             updateDisplays();
             resetPulse();
             invalidate();
-            return feedback("Detected " + monitors().length + " display(s).");
+            return reportDisplays(false);
         }
     } catch { /* A permission denial is normal in some Electron builds. */ }
     if (!enabled || session !== generation) return;

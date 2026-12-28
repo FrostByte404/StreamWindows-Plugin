@@ -3,7 +3,7 @@
 import { findGroupChildrenByChildId, type NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { closeModal, Menu, openModal, React, ReactDOM } from "@webpack/common";
 
-import { beginDrag, changeLevel, clearAudio, endDrag, finishDrag, mixer, mixMode, mute, needsAudioPolling, resetAudioLookup, saveLevel, slideLevel, syncAudio, temporary, volumeControls } from "./audio";
+import { beginDrag, changeLevel, clearAudio, endDrag, mixer, mixMode, mute, needsAudioPolling, resetAudioLookup, saveLevel, slideLevel, syncAudio, temporary, volumeControls } from "./audio";
 import { checking, checkUpdates, diagnosticReport, health, log, missing, releasePage, stopDiagnostics, trace, updateStatus } from "./diagnostics";
 import { activeDisplayList, adjust, checkFocus, delayedWindows, desktopAreas, detectDisplays, endFocus, expanded, focusMode, focusView, fullScreen, monitors, movable, moveToDisplay, place, positions, putSlot, resetDisplays, scanDesktop, snapshot, updateDisplays } from "./displays";
 import { fullscreen } from "./fullscreen";
@@ -14,8 +14,8 @@ import { clearStatus, clearTimers, disableRuntime, enabled, failures, feedback, 
 import { binding, handleShortcut } from "./shortcuts";
 import { Manager } from "./ui";
 import { cameraGapUntil, incompleteCameras, reconnecting, resetVideo, titleFor, voiceChannel, watched } from "./video";
-import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, isPinned, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, setPin, storedWindow, tracked } from "./windowState";
-import { cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
+import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, isPinned, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, setPin, storedWindow, tracked, workArea } from "./windowState";
+import { cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, layoutAvailability, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
 
 function run(command: Command, selected?: Tile) {
     if (!enabled) return;
@@ -134,7 +134,7 @@ export const patch: NavContextMenuPatchCallback = (children, props) => {
     }
     if (tiles.length > 1 && tiles.some(t => !detached(t)))
         children.push(item("all", "Pop Out All Watched", "open"));
-    if (tiles.filter(t => getWindow(t)).length >= 2)
+    if (layoutAvailability(tiles.map(getWindow)).canTile)
         children.push(item("grid", "Tile Stream Windows", "grid"));
     if (canReturn(tiles))
         children.push(item("return", "Return All Watched", "return"));
@@ -292,7 +292,7 @@ function publish(tiles: Tile[], windows: Map<string, Window | undefined>, force 
             ids.add(t.ownerId);
         }
         next.push(t.key, !!w, outside, w && isPinned(t), !!(w && fullScreen(w)),
-            w?.outerWidth, w?.outerHeight, w?.screenX, w?.screenY);
+            w && movable(w), w?.outerWidth, w?.outerHeight, w?.screenX, w?.screenY);
     }
     syncInline(ids);
     if (force || !sameValues(signature, next)) {
@@ -440,7 +440,6 @@ function showManager() {
         onCloseCallback() {
             if (managerSession !== session) return;
             setManagerKey();
-            endDrag();
             resetPulse();
             recoverLayers();
         }
@@ -492,7 +491,7 @@ function canReturn(tiles: Tile[]) {
 const model = {
     get canReturn() { return canReturn(visibleTiles); },
     opening: (t: Tile) => pending.has(t.key),
-    releasePage, checkUpdates, beginDrag, endDrag, finishDrag, slideLevel,
+    releasePage, checkUpdates, beginDrag, endDrag, slideLevel,
     diagnosticReport() {
         const tiles = watched(), windows = tiles.map(getWindow);
         return diagnosticReport({
@@ -531,7 +530,7 @@ const model = {
     get overlays() { return Array.from(tracked.values()); },
     get log() { return log; },
     labels, defaults, keyLabel, binding, changeSetting, notify: feedback, openManager,
-    watched, detached, getWindow, liveDocument, titleFor, slotOwner, movable, isPinned, setPin, fullscreen, fullScreen,
+    watched, detached, getWindow, liveDocument, titleFor, slotOwner, workArea, movable, layoutAvailability, isPinned, setPin, fullscreen, fullScreen,
     expanded: (w: Window) => expanded.has(w),
     borderlessCSS, fullscreenCSS: bar + " { display: none !important; }", grip, monitors, detectDisplays, moveToDisplay, changeLevel, mute, saveLevel, mixMode,
     focusMode, endFocus,
