@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { type Action, type Command, defaults, isMac, persist, profile, settings } from "./profiles";
+import { type Action, type Command, defaults, persist, profile, settings } from "./profiles";
 import { managerKey } from "./runtime";
 import { voiceChannel } from "./video";
 
@@ -13,7 +13,7 @@ export function chord(e: KeyboardEvent) {
 export function binding(action: Action, e: KeyboardEvent) {
     const value = chord(e);
     if (!value || (!e.ctrlKey && !e.altKey && !e.metaKey && !/^F\d+$/.test(value)))
-        return isMac ? "Use Control, Command or Option with a letter, number or Return, or use a function key." : "Use Ctrl or Alt with a letter, number or Enter, or use a function key.";
+        return "Use Ctrl, Alt or Win with a letter, number or Enter, or use a function key.";
     if (Object.entries(profile.keys).some(([key, v]) => key !== action && v === value))
         return "That shortcut is already assigned.";
     profile.keys[action] = value;

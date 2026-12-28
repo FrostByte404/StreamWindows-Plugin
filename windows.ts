@@ -3,13 +3,13 @@
 import * as DataStore from "@api/DataStore";
 
 import { health, trace } from "./diagnostics";
-import { activeDisplayList, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, nativeWindows, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop, setPin } from "./displays";
+import { activeDisplayList, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop, setPin } from "./displays";
 import { attachBorderless, fullscreen, releaseFullscreen } from "./fullscreen";
 import { type Area, focusAreas, grid, sameArea, slotOwner, type Tile, valid } from "./layout";
 import { account, currentAccount, generation, profile, ready, settings } from "./profiles";
 import { enabled, invalidate, later, managerKey, notify, resetPulse, safely, scheduleSync, timers } from "./runtime";
 import { voiceChannel, watched } from "./video";
-import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, liveDocument, participant, pending, pinned, planned, poppedOut, titleVisible, tracked, workArea } from "./windowState";
+import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, liveDocument, nativeWindows, participant, pending, pinned, planned, poppedOut, titleVisible, tracked, windowArea, workArea } from "./windowState";
 
 let layoutTimer: number | undefined;
 
@@ -35,7 +35,7 @@ function watchWindow(tile: Tile, w: Window) {
     let last = bounds(w), written = false;
     type Layout = Record<string, Area>;
     const save = (force = false) => {
-        if (!remember || !historyReady || w.closed || doc.hidden || settings.store.autoTile || !movable(w)
+        if (!remember || !historyReady || w.closed || settings.store.autoTile || !movable(w)
             || displaced.has(w) || delayedWindows.has(w) || focusView?.originals.has(w)) return;
         const area = bounds(w);
         if (!valid(area) || area.left <= -30000 || area.top <= -30000) return;
@@ -81,7 +81,11 @@ function watchWindow(tile: Tile, w: Window) {
         if (doc.fullscreenElement && expanded.has(w)) restoreWindow(w);
         scheduleSync();
     };
-    if (desktop()) w.addEventListener("keydown", exitNative, true);
+    const visibility = () => { void scanDesktop(true); };
+    if (desktop()) {
+        w.addEventListener("keydown", exitNative, true);
+        doc.addEventListener("visibilitychange", visibility);
+    }
     if (desktop() || settings.store.borderless || domOwned.has(w)) doc.addEventListener("fullscreenchange", syncFullscreen);
     tracked.set(tile.key, {
         tile, w, doc, syncFullscreen,
@@ -95,6 +99,7 @@ function watchWindow(tile: Tile, w: Window) {
             }
             removeBorderless?.(refresh);
             w.removeEventListener("keydown", exitNative, true);
+            doc.removeEventListener("visibilitychange", visibility);
             doc.removeEventListener("fullscreenchange", syncFullscreen);
             if (!refresh) releaseFullscreen(w, doc);
         }
@@ -303,7 +308,7 @@ function windowGroups(open: (Window | undefined)[]) {
     const groups = new Map<string, { area: Area; windows: Window[]; }>();
     for (const w of open) {
         if (!w || !movable(w)) continue;
-        const area = workArea(w.screen);
+        const area = windowArea(w);
         const id = [area.left, area.top, area.width, area.height].join(",");
         if (!groups.has(id)) groups.set(id, { area, windows: [] });
         groups.get(id)!.windows.push(w);

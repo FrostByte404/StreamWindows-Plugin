@@ -5,10 +5,10 @@ import { type Area, constrain, correctedSize, displayFor, focusAreas, sameArea, 
 import { generation, profile } from "./profiles";
 import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
 import { watched } from "./video";
-import { bar, bounds, desktop, type DesktopWindow, getWindow, type LayoutRequest, liveDocument, pinned, requestPin, returning, storePin, titleVisible, tracked, workArea } from "./windowState";
+import { bar, bounds, desktop, getWindow, type LayoutRequest, liveDocument, nativeWindows, pinned, rendererBounds, requestPin, returning, storePin, titleVisible, tracked, windowArea, workArea } from "./windowState";
 
 const displayIds = new WeakMap<Area, number>();
-export const nativeWindows = new WeakMap<Window, DesktopWindow>();
+const displayScales = new WeakMap<Area, number>();
 export const nativeOwned = new WeakSet<Window>();
 export const transitioning = new WeakSet<Window>();
 export const domOwned = new WeakMap<Window, Element>();
@@ -44,11 +44,12 @@ async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial:
         if (!areas.length) throw Error("Empty desktop");
         const previous = desktopAreas;
         let changed = !previous || areas.length !== previous.length ||
-            areas.some((a, i) => a.id !== displayIds.get(previous[i]) || !sameArea(a, previous[i]));
+            areas.some((a, i) => a.id !== displayIds.get(previous[i]) || a.scaleFactor !== displayScales.get(previous[i]) || !sameArea(a, previous[i]));
         if (changed) {
-            desktopAreas = areas.map(({ id, left, top, width, height }) => {
+            desktopAreas = areas.map(({ id, scaleFactor, left, top, width, height }) => {
                 const area = { left, top, width, height };
                 displayIds.set(area, id);
+                if (scaleFactor != null) displayScales.set(area, scaleFactor);
                 return area;
             });
             displays = undefined;
@@ -58,9 +59,15 @@ async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial:
             const { w } = entry;
             if (tracked.get(key) !== entry || transitioning.has(w)) continue;
             const before = nativeWindows.get(w), after = states.get(key);
-            if (before?.full !== after?.full || before?.pinned !== after?.pinned) changed = true;
-            if (after) nativeWindows.set(w, { ...after });
-            else nativeWindows.delete(w);
+            if (before?.full !== after?.full || before?.pinned !== after?.pinned || before?.minimized !== after?.minimized ||
+                before?.display !== after?.display) changed = true;
+            if (after) {
+                const screen = desktopAreas?.find(a => displayIds.get(a) === after.display);
+                const observed = rendererBounds(w);
+                if (after.area && (!before?.area || !sameArea(before.area, after.area) || !sameArea(before.observed, observed)))
+                    changed = true;
+                nativeWindows.set(w, { ...after, screen, observed });
+            } else nativeWindows.delete(w);
             if (!after?.full || before?.id !== after.id) nativeOwned.delete(w);
             if (after?.full && expanded.has(w)) restoreWindow(w, false);
         }
@@ -70,6 +77,13 @@ async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial:
     } catch {
         if (serial === scan && session === generation && enabled) {
             desktopAreas = undefined;
+            for (const { w } of entries.values()) {
+                const state = nativeWindows.get(w);
+                if (state) {
+                    state.area = undefined;
+                    state.minimized = undefined;
+                }
+            }
             trace("Desktop window access unavailable");
             invalidate();
         }
@@ -172,7 +186,10 @@ export async function detectDisplays() {
 }
 export function minimized(w: Window, doc = liveDocument(w)) {
     // Windows can report its offscreen placeholder before visibility changes.
-    return !!doc && (doc.hidden || w.screenX <= -30000 || w.screenY <= -30000);
+    const state = nativeWindows.get(w);
+    return !!doc && (w.screenX <= -30000 || w.screenY <= -30000 ||
+        !!state?.area && (state.area.left <= -30000 || state.area.top <= -30000) ||
+        (state?.minimized ?? doc.hidden));
 }
 export function movable(w: Window) {
     const doc = liveDocument(w);
@@ -191,10 +208,13 @@ export function place(w: Window, a: Area) {
     moves.delete(w);
     placements.set(w, a);
     pendingSizes.delete(w);
-    if (w.outerWidth !== a.width || w.outerHeight !== a.height) {
-        const before = bounds(w);
+    const before = bounds(w);
+    // moveTo can forward Chromium's outer size, including invisible margins,
+    // even when Electron already has the requested width and height.
+    if (before.width !== a.width || before.height !== a.height || w.outerWidth !== a.width || w.outerHeight !== a.height) {
         w.resizeTo(a.width, a.height);
-        if (w.outerWidth === before.width && w.outerHeight === before.height) pendingSizes.set(w, before);
+        const after = bounds(w);
+        if (after.width === before.width && after.height === before.height) pendingSizes.set(w, before);
     }
     w.moveTo(a.left, a.top);
     positions.set(w, { last: bounds(w), settleUntil: Date.now() + 600 });
@@ -205,8 +225,13 @@ export function place(w: Window, a: Area) {
 export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutRequest) {
     const doc = liveDocument(w), session = generation;
     let before = bounds(w), target = { ...cell };
-    const id = displayIds.get(screen), origin = workArea(w.screen);
-    let canCross = id != null && !sameArea(screen, origin);
+    const id = displayIds.get(screen), origin = windowArea(w);
+    const sourceScale = displayScales.get(origin) ?? w.devicePixelRatio;
+    const crossing = !sameArea(screen, origin);
+    let canCross = id != null && crossing;
+    let arriving = crossing;
+    let waitingForScale: Area | undefined;
+    const scaleDeadline = Date.now() + 2000;
     let corrected = false;
     const finish = (ok: boolean) => request?.complete(ok);
     const current = () => enabled && generation === session && placements.get(w) === target &&
@@ -231,11 +256,37 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
             (actual.width > cell.width || actual.height > cell.height) &&
             w.innerWidth <= client.width && w.innerHeight <= client.height;
     }
-    function check(remaining: number, viewport?: Viewport) {
+    function sourceSized(actual: Area) {
+        const scale = (displayScales.get(screen) ?? w.devicePixelRatio) / sourceScale;
+        if (!Number.isFinite(scale) || scale === 1) return false;
+        const width = Math.min(cell.width, origin.width), height = Math.min(cell.height, origin.height);
+        if (actual.width === width && actual.height === height)
+            return width !== cell.width || height !== cell.height;
+        // Allow the same frame offsets as the correction below. An unrelated
+        // corner drag can also shrink both dimensions at the same origin.
+        const scaled = (x: number, y: number) => Math.abs(actual.width - x * scale) <= 32 && Math.abs(actual.height - y * scale) <= 64;
+        return scale < 1 && actual.width < cell.width && actual.height < cell.height &&
+            (scaled(width, height) || scaled(cell.width, cell.height));
+    }
+    function check(remaining: number, viewport?: Viewport, retryScan = true) {
         if (!current()) return;
+        const state = nativeWindows.get(w);
+        if (!state?.area) return measure(remaining, viewport);
+        // A frameless renderer can report a perfect fit when the actual
+        // window is inset. Verify the owned window before any correction.
+        void scanDesktop(true).then(ok => {
+            if (!current()) return;
+            if (nativeWindows.get(w)?.id !== state.id) return finish(false);
+            // A pin reply can invalidate the in-flight desktop snapshot.
+            if (!ok && retryScan && desktopAreas) return check(remaining, viewport, false);
+            if (!ok) return finish(false);
+            safely(() => measure(remaining, viewport));
+        });
+    }
+    function measure(remaining: number, viewport?: Viewport) {
         if (!movable(w) || (id != null && !desktopAreas?.includes(screen))) return finish(false);
         const actual = bounds(w);
-        const display = workArea(w.screen);
+        const display = windowArea(w);
         // Windows may clamp a renderer move to the current monitor *after*
         // moveTo returns. Only retry an ignored move or that exact clamp.
         const edge = constrain({ ...actual, left: cell.left, top: cell.top }, display);
@@ -257,6 +308,27 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         }
 
         canCross = false;
+        // Windows can apply resizeTo at the source scale and clamp to the
+        // source work area before moveTo lands. Retry only on first arrival
+        // at the requested origin, for that clamp or a scaled-down rectangle.
+        if (arriving) {
+            if (waitingForScale && !sameArea(waitingForScale, actual) && !sameArea(cell, actual)) return finish(false);
+            if (actual.left === cell.left && actual.top === cell.top && sourceSized(actual)) {
+                // Electron can report the destination before Chromium has
+                // updated the work area that limits resizeTo.
+                if (sameArea(workArea(w.screen), origin)) {
+                    if (Date.now() >= scaleDeadline) return finish(false);
+                    waitingForScale = actual;
+                    return void later(() => check(remaining), 150);
+                }
+                arriving = false;
+                before = actual;
+                if (!send()) return finish(false);
+                last = bounds(w);
+                return void later(() => check(6), 200);
+            }
+            arriving = false;
+        }
         // A move or another Apply can reuse the provisional bounds from a
         // previous resize. Verify them even if this send only moved the window.
         if (!viewport && sameArea(target, actual)) {
@@ -271,14 +343,19 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
             // renderer may add its frame after the quiet interval. Consume
             // the first change, leaving automatic tiling free of extra reads.
             const state = positions.get(w);
-            if (request && viewport && !corrected && state) {
+            if (request && state) {
                 const expires = Date.now() + frameGrace;
                 state.verify = () => {
                     const active = Date.now() <= expires && current() && movable(w);
                     const next = active && bounds(w);
                     if (next && sameArea(cell, next)) return;
                     state.verify = undefined;
-                    if (!next || !frameGrew(next, viewport)) return;
+                    if (!next) return;
+                    // Recheck before snap or aspect handling replaces the
+                    // baseline. A shrink after settling never gets a retry.
+                    const shrank = next.left === cell.left && next.top === cell.top &&
+                        (next.width < cell.width || next.height < cell.height);
+                    if (!shrank && (corrected || !frameGrew(next, viewport))) return;
                     request.recheck();
                     check(0, viewport);
                 };
@@ -388,7 +465,7 @@ export function moveToDisplay(w: Window, screen: Area, interactive = false) {
 export function snapshot(t: Tile): Slot | undefined {
     const w = getWindow(t);
     if (!w || !movable(w) || !valid(bounds(w))) return;
-    return { owner: slotOwner(t), area: bounds(w), pin: isPinned(t), screen: workArea(w.screen) };
+    return { owner: slotOwner(t), area: bounds(w), pin: isPinned(t), screen: windowArea(w) };
 }
 export function putSlot(t: Tile, slot: Slot, position = true, request?: LayoutRequest) {
     const w = getWindow(t);
@@ -396,7 +473,7 @@ export function putSlot(t: Tile, slot: Slot, position = true, request?: LayoutRe
     if (!w || !valid(slot.area)) return request?.complete(false);
     if (position && movable(w)) {
         if (valid(slot.screen)) positionOnDisplay(w, slot, monitors(), request);
-        else placeTile(w, slot.area, workArea(w.screen), request);
+        else placeTile(w, slot.area, windowArea(w), request);
     } else request?.complete(false);
     setPin(t, slot.pin);
 }
@@ -422,8 +499,8 @@ function positionOnDisplay(w: Window, original: Placement, screens: Area[], requ
     }
 }
 
-// ScreenDetails is live. Sample it with the existing status timer so a Dock,
-// scaling or cable change is handled even while the manager is closed.
+// Sample live ScreenDetails with the status timer so changes to the taskbar,
+// scaling or connected displays are handled while the manager is closed.
 export function updateDisplays() {
     if (!activeDisplayList()) return;
     const screens = monitors();
@@ -434,7 +511,7 @@ export function updateDisplays() {
     for (const { w } of tracked.values()) {
         if (!movable(w)) continue;
         const last = recent.get(w), missing = displaced.get(w);
-        const area = bounds(w), screen = workArea(w.screen);
+        const area = bounds(w), screen = windowArea(w);
         if (!valid(area) || !valid(screen)) continue;
         const changedWhileOpen = last && last.topology !== next;
         if (missing) {
@@ -445,7 +522,7 @@ export function updateDisplays() {
             const target = displayFor(previous.screen, screens);
             if (!target || !sameArea(target, previous.screen)) positionOnDisplay(w, previous, screens);
         }
-        recent.set(w, { screen: workArea(w.screen), area: bounds(w), topology: next });
+        recent.set(w, { screen: windowArea(w), area: bounds(w), topology: next });
     }
     if (changed) invalidate();
 }
@@ -479,11 +556,11 @@ export function focusMode(tile: Tile) {
     if (focusView?.key === tile.key) return endFocus();
     const main = getWindow(tile);
     if (!main || !movable(main)) return feedback("Open a window and leave fullscreen first.");
-    const screen = workArea(main.screen);
+    const screen = windowArea(main);
     const windows = [main];
     for (const t of watched()) {
         const w = getWindow(t);
-        if (w && w !== main && movable(w) && sameArea(screen, workArea(w.screen))) windows.push(w);
+        if (w && w !== main && movable(w) && sameArea(screen, windowArea(w))) windows.push(w);
     }
     const areas = focusAreas(screen, windows.length);
     if (!areas.length) return feedback("Focus mode needs room for at least two windowed streams on this display.");
@@ -510,7 +587,7 @@ export function checkFocus(tiles: Tile[]) {
     }
     if (!focusView) return;
     for (const w of focusView.originals.keys()) {
-        if (!available.has(w) || (movable(w) && !sameArea(workArea(w.screen), focusView.screen))) {
+        if (!available.has(w) || (movable(w) && !sameArea(windowArea(w), focusView.screen))) {
             endFocus();
             break;
         }
@@ -521,7 +598,7 @@ export function checkFocus(tiles: Tile[]) {
 export const positions = new WeakMap<Window, { last: Area; before?: Area; settleUntil?: number; verify?: () => void; }>();
 export function adjust(w: Window, areas: Map<Window, Area>) {
     if (focusView?.originals.has(w)) { positions.delete(w); return; }
-    const a = areas.get(w)!, s = workArea(w.screen), prev = positions.get(w);
+    const a = areas.get(w)!, s = windowArea(w), prev = positions.get(w);
     const same = (b?: Area) => b && b.left === a.left && b.top === a.top && b.width === a.width && b.height === a.height;
     // A new or programmatically positioned window must settle before we
     // listen for a manual resize. Absorb OS adjustments as the new baseline.
@@ -567,8 +644,8 @@ export function adjust(w: Window, areas: Map<Window, Area>) {
         // Read geometry only. Discord owns the video and its playback.
         const video = w.document.querySelector("video");
         const ratio = video?.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
-        const chrome = Math.max(0, w.outerHeight - w.innerHeight) + (w.document.querySelector<HTMLElement>(bar)?.offsetHeight ?? 0);
-        const side = Math.max(0, w.outerWidth - w.innerWidth);
+        const chrome = Math.max(0, a.height - w.innerHeight) + (w.document.querySelector<HTMLElement>(bar)?.offsetHeight ?? 0);
+        const side = Math.max(0, a.width - w.innerWidth);
         if (a.width > side && a.height > chrome) {
             const fit = correctedSize(a, old, ratio, chrome, side);
             if (fit.width > s.width || fit.height > s.height) {

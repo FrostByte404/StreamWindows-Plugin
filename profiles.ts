@@ -8,18 +8,14 @@ import { UserStore } from "@webpack/common";
 import { type Slot, valid } from "./layout";
 import { enabled, fault, feedback, invalidate, later, rebindWindows, resetPulse, timers } from "./runtime";
 
-export const isMac = typeof navigator !== "undefined" && /^Mac/i.test(navigator.platform);
 export function keyLabel(value: string) {
-    return isMac ? value.replace("Ctrl+", "Control+").replace("Meta+", "Command+").replace("Alt+", "Option+").replace("Enter", "Return") : value;
+    return value.replace("Meta+", "Win+");
 }
 export type Command = "open" | "pin" | "grid" | "return" | "home";
 // Manager data is local. Keep presets scoped by signed-in account.
 export type Preset = { name: string; slots: Slot[]; };
 export type Action = Exclude<Command, "pin"> | "manager" | "fullscreen";
-export const defaults: Record<Action, string> = isMac ? {
-    manager: "Ctrl+Meta+M", open: "Ctrl+Meta+P", grid: "Ctrl+Meta+G",
-    return: "Ctrl+Meta+R", home: "Ctrl+Meta+H", fullscreen: "Ctrl+Meta+Enter"
-} : {
+export const defaults: Record<Action, string> = {
     manager: "Ctrl+Alt+M", open: "Ctrl+Alt+P", grid: "Ctrl+Alt+G",
     return: "Ctrl+Alt+R", home: "Ctrl+Alt+H", fullscreen: "F11"
 };
@@ -103,7 +99,7 @@ export const settings = definePluginSettings({
     },
     shortcuts: {
         type: OptionType.BOOLEAN,
-        description: "Use your configured shortcuts. The manager opens by default with " + (isMac ? "Control+Command+M." : "Ctrl+Alt+M."),
+        description: "Use your configured shortcuts. The manager opens by default with Ctrl+Alt+M.",
         default: true,
         onChange: hostChanged
     },

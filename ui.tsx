@@ -118,11 +118,11 @@ function WindowButtons({ model: m, tile, w, floating }: StreamProps & { w: Windo
 
 type CardProps = StreamProps & { w?: Window; screens: Area[]; display?: Area; single: boolean; canFocus: boolean; };
 
-function StreamCard({ tile, model: m, w, screens, display, single, canFocus }: CardProps) {
+function StreamCard({ tile, model: m, w, screens, display, single, canFocus, area }: CardProps & { area?: Area; }) {
     const name = m.titleFor(m.slotOwner(tile));
     const focused = m.focused === tile.key;
     const position = !w ? (m.detached(tile) ? "Opening…" : "In call")
-        : m.fullScreen(w) ? "Fullscreen" : m.minimized(w) ? "Minimized" : w.outerWidth + " × " + w.outerHeight;
+        : m.fullScreen(w) ? "Fullscreen" : m.minimized(w) ? "Minimized" : area?.width + " × " + area?.height;
     const title = tile.camera ? name.replace(/ · Camera$/, "") : name;
     return (
         <div className="vc-sw-card vc-sw-video" role="group" aria-label={name}>
@@ -174,8 +174,9 @@ function StreamCard({ tile, model: m, w, screens, display, single, canFocus }: C
 function Card(props: CardProps) {
     const { tile: t, w, model: m, screens, single } = props;
     const owner = m.slotOwner(t);
-    return React.useMemo(() => <StreamCard {...props} />, [
-        t.key, owner, m.titleFor(owner), w, w?.outerWidth, w?.outerHeight, props.display, screens, single,
+    const area = w && m.bounds(w);
+    return React.useMemo(() => <StreamCard {...props} area={area} />, [
+        t.key, owner, m.titleFor(owner), w, area?.width, area?.height, props.display, screens, single,
         w && m.fullScreen(w), w && m.expanded(w), w && m.minimized(w), w && m.movable(w), w && m.isPinned(t), props.canFocus,
         !w && m.detached(t), !w && m.opening(t), m.focused === t.key, m.profile.friends.some(s => s.owner === owner),
         m.options.audio, m.level(t), m.solo === t.key, m.mixing, m.channelCount
@@ -196,7 +197,7 @@ function Streams({ model: m, design }: Props & { design(): void; }) {
         </div>
         {m.config.shortcuts && <small>Open Stream Manager with <kbd>{m.keyLabel(m.profile.keys.manager)}</kbd></small>}
     </div>;
-    const displays = windows.map(w => w && m.displayFor(m.workArea(w.screen), screens));
+    const displays = windows.map(w => w && m.displayFor(m.windowArea(w), screens));
     const { canTile, focusable } = m.layoutAvailability(windows);
     const canOpen = tiles.some((t, i) => !windows[i] && !m.detached(t));
     return (
@@ -346,7 +347,10 @@ function Editor({ model: m, draft, edit }: Props & { draft: Draft; edit: Design[
                 </select>}
                 <button disabled={!screens.length || slots.length >= 50} onClick={() => {
                     const screen = (active && m.displayFor(active.screen, screens)) || screens[0];
-                    const area = m.scaleArea(m.template(screen, "Four-grid")[0], screen, screen);
+                    const occupied = slots.filter(s => m.displayFor(s.screen, screens) === screen)
+                        .map(s => m.scaleArea(s.area, s.screen, screen));
+                    const area = m.customSlot(screen, occupied);
+                    if (!area) return m.notify("No room on this display. Resize or remove a slot first.");
                     setSlots([...slots, { screen, area, pin: false, owner: "" }], slots.length);
                 }}>Add custom slot</button>
                 {active && <button onClick={() => {
@@ -583,7 +587,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.2.3" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.2.4" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>

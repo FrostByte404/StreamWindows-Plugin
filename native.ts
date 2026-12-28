@@ -56,12 +56,18 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[]) {
     const parent = parentOf(event);
     observe(parent);
     if (keys.length) for (const [key, win] of match(parent, keys)) {
-        if (win) windows.push({ key, id: win.id, full: win.isFullScreen(), pinned: win.isAlwaysOnTop() });
+        if (!win) continue;
+        const rect = win.getBounds();
+        windows.push({
+            key, id: win.id, full: win.isFullScreen(), pinned: win.isAlwaysOnTop(), minimized: win.isMinimized(),
+            display: screen.getDisplayMatching(rect).id,
+            area: { left: rect.x, top: rect.y, width: rect.width, height: rect.height }
+        });
     }
     return {
-        build: "SW_NATIVE_123_RELEASE",
-        displays: screen.getAllDisplays().map(({ id, workArea: a }) => ({
-            id, left: a.x, top: a.y, width: a.width, height: a.height
+        build: "SW_NATIVE_124_RELEASE",
+        displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
+            id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),
         windows
     };
@@ -102,7 +108,7 @@ export async function fullscreen(event: IpcMainInvokeEvent, key: string, id: num
     if (typeof full !== "boolean" || before === full) return { full: before, changed: false };
     if (win.isMinimized()) win.restore();
     if (full) win.focus();
-    // macOS finishes the transition asynchronously. Remove listeners on
+    // Electron may finish the transition asynchronously. Remove listeners on
     // every exit, including destruction and refused transitions.
     await new Promise<void>((resolve, reject) => {
         const finish = () => {

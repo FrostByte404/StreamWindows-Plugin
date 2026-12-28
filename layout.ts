@@ -97,6 +97,22 @@ export function template(screen: Area, name: string): Area[] {
     });
 }
 
+// Prefer the editor's shared grid edges. For hand-sized slots a smaller
+// opening can start at the display edge or the edge of an existing slot.
+export function customSlot(screen: Area, occupied: Area[]) {
+    const free = (a: Area) => !occupied.some(b => a.left < b.left + b.width && b.left < a.left + a.width &&
+        a.top < b.top + b.height && b.top < a.top + a.height);
+    const quarter = template(screen, "Four-grid").find(a => valid(a) && free(a));
+    if (quarter) return quarter;
+    const xs = [screen.left, ...occupied.map(a => a.left + a.width)];
+    const ys = [screen.top, ...occupied.map(a => a.top + a.height)];
+    for (const top of ys) for (const left of xs) {
+        const area = { left, top, width: 180, height: 100 };
+        if (left + area.width <= screen.left + screen.width && top + area.height <= screen.top + screen.height && free(area))
+            return area;
+    }
+}
+
 export function sameArea(a: Area, b: Area) {
     return a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
 }

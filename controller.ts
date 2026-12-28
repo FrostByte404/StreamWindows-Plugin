@@ -7,14 +7,14 @@ import { beginDrag, changeLevel, clearAudio, endDrag, mixer, mixMode, mute, need
 import { checking, checkUpdates, diagnosticReport, health, log, missing, releasePage, stopDiagnostics, trace, updateStatus } from "./diagnostics";
 import { activeDisplayList, adjust, checkFocus, delayedWindows, desktopAreas, detectDisplays, endFocus, expanded, focusMode, focusView, fullScreen, isPinned, minimized, monitors, movable, moveToDisplay, place, positions, putSlot, resetDisplays, scanDesktop, setPin, snapshot, updateDisplays } from "./displays";
 import { fullscreen } from "./fullscreen";
-import { type Area, displayFor, exportLayout, importLayout, matchSlots, sameArea, scaleArea, type Slot, slotOwner, template, type Tile, valid } from "./layout";
+import { type Area, customSlot, displayFor, exportLayout, importLayout, matchSlots, sameArea, scaleArea, type Slot, slotOwner, template, type Tile, valid } from "./layout";
 import { checkLayers, clearLayers, inlineHosts, inlineObserver, scanInline, stopInline, syncInline, syncLayers } from "./overlays";
 import { account, applyBehavior, behavior, closeProfile, type Command, currentAccount, defaults, flushOpacity, generation, keyLabel, labels, loadProfile, options, persist, type Preset, profile, readOnly, ready, setOpacity, settings } from "./profiles";
 import { clearStatus, clearTimers, disableRuntime, enabled, failures, feedback, invalidate, later, managerKey, notify, resetPulse, revision, safely, scheduleSync, setManagerKey, startRuntime, status, subscribe } from "./runtime";
 import { binding, handleShortcut } from "./shortcuts";
 import { Manager } from "./ui";
 import { cameraGapUntil, incompleteCameras, reconnecting, resetVideo, titleFor, voiceChannel, watched } from "./video";
-import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, storedWindow, tracked, workArea } from "./windowState";
+import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, storedWindow, tracked, windowArea } from "./windowState";
 import { cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, layoutAvailability, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
 
 function run(command: Command, selected?: Tile) {
@@ -554,7 +554,7 @@ const model = {
     get overlays() { return Array.from(tracked.values()); },
     get log() { return log; },
     labels, defaults, keyLabel, binding, changeSetting, notify: feedback, openManager,
-    watched, detached, getWindow, liveDocument, titleFor, slotOwner, workArea, minimized, movable, layoutAvailability, isPinned, setPin, fullscreen, fullScreen,
+    watched, detached, getWindow, liveDocument, titleFor, slotOwner, bounds, windowArea, minimized, movable, layoutAvailability, isPinned, setPin, fullscreen, fullScreen,
     expanded: (w: Window) => expanded.has(w),
     borderlessCSS, fullscreenCSS: bar + " { display: none !important; }", grip, monitors, detectDisplays, moveToDisplay, changeLevel, mute, saveLevel, mixMode,
     focusMode, endFocus,
@@ -563,7 +563,7 @@ const model = {
     get mixing() { return !!temporary; },
     get channelCount() { return mixer.size; },
     ...volumeControls,
-    saveDefault, savePreset, applyPreset, run, captureLayout, currentSlots, template, sameArea, scaleArea, displayFor, importLayout,
+    saveDefault, savePreset, applyPreset, run, captureLayout, currentSlots, template, customSlot, sameArea, scaleArea, displayFor, importLayout,
     exportLayout: (slots: Slot[]) => exportLayout(slots, monitors()),
     act(action: () => void) {
         if (!enabled || currentAccount() !== account) return;

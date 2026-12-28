@@ -3,7 +3,7 @@
 import { ApplicationStreamingStore, ChannelRTCStore, FluxDispatcher, PopoutWindowStore, SelectedChannelStore, UserStore } from "@webpack/common";
 
 import { layerCounts } from "./overlays";
-import { isMac, profile, readOnly, settings } from "./profiles";
+import { profile, readOnly, settings } from "./profiles";
 import { enabled, failures, invalidate } from "./runtime";
 
 export function missing() {
@@ -29,7 +29,7 @@ export function trace(text: string) {
     if (log.length > 30) log.shift();
 }
 
-const version = "1.2.3";
+const version = "1.2.4";
 export const releasePage = "https://github.com/FrostByte404/StreamWindows/releases/latest";
 export let checking: AbortController | undefined;
 export let updateStatus = "";
@@ -79,7 +79,7 @@ type Activity = {
 export function diagnosticReport(activity: Activity) {
     return JSON.stringify({
         compatibility: { unavailable: health() },
-        version, build: "SW_RENDERER_123_RELEASE", platform: isMac ? "macOS" : /^Win/.test(navigator.platform) ? "Windows" : "Other",
+        version, build: "SW_RENDERER_124_RELEASE", platform: /^Win/.test(navigator.platform) ? "Windows" : "Other",
         ...activity, ...layerCounts(),
         button: profile.options.button, floating: profile.options.floating,
         layouts: profile.presets.length, streamerDefaults: profile.friends.length,

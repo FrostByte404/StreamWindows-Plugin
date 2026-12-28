@@ -2,7 +2,7 @@
 
 import { ChannelRTCStore, FluxDispatcher, PopoutActions, PopoutWindowStore } from "@webpack/common";
 
-import { type Area, type Slot, type Tile } from "./layout";
+import { type Area, sameArea, type Slot, type Tile } from "./layout";
 import { fault } from "./runtime";
 
 export const bar = '[data-popout-root] :is([class^="popout_"],[class*=" popout_"]) > :is([class^="titleBar_"],[class*=" titleBar_"])';
@@ -36,8 +36,22 @@ export function borderlessCSS(compact: boolean, full = false) {
         html:has(:fullscreen) ${bar}, html:has(:fullscreen) #${grip} { display: none !important; }
     `;
 }
-export function bounds(w: Window): Area {
+export function rendererBounds(w: Window): Area {
     return { left: w.screenX, top: w.screenY, width: w.outerWidth, height: w.outerHeight };
+}
+// Chromium can include invisible frame margins or freeze coordinates while
+// covered. Use Electron's rectangle until the renderer observes another move.
+export const nativeWindows = new WeakMap<Window, DesktopWindow & { observed: Area; screen?: Area; }>();
+function measurement(w: Window, raw: Area) {
+    const state = nativeWindows.get(w);
+    if (state?.area && (sameArea(raw, state.observed) || liveDocument(w)?.hidden)) return state;
+}
+export function bounds(w: Window): Area {
+    const raw = rendererBounds(w);
+    return measurement(w, raw)?.area ?? raw;
+}
+export function windowArea(w: Window): Area {
+    return measurement(w, rendererBounds(w))?.screen ?? workArea(w.screen);
 }
 
 export function sameValues(before: readonly unknown[], after: readonly unknown[]) {
@@ -63,9 +77,12 @@ export function workArea(s: Screen): Area {
 }
 // Vencord and Equicord expose userplugin native methods through the preload.
 // Keep IDs in memory only. Portable layouts contain rectangles, never IDs.
-export type DesktopWindow = { key: string; id: number; full: boolean; pinned?: boolean; };
+export type DesktopWindow = {
+    key: string; id: number; full: boolean; pinned?: boolean;
+    minimized?: boolean; area?: Area; display?: number;
+};
 type Desktop = {
-    snapshot(keys: string[]): Promise<{ displays: (Area & { id: number; })[]; windows: DesktopWindow[]; }>;
+    snapshot(keys: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
     move(key: string, id: number, display: number): Promise<boolean>;
     pin?(key: string, id: number, value: boolean): Promise<boolean>;
     fullscreen(key: string, id: number, full: boolean): Promise<boolean | { full: boolean; changed: boolean; }>;

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { trace } from "./diagnostics";
-import { domOwned, expanded, invalidateScan, movable, moves, nativeOwned, nativeWindows, place, restoreWindow, scanDesktop, transitioning } from "./displays";
-import { generation, isMac, keyLabel, profile, settings } from "./profiles";
+import { domOwned, expanded, invalidateScan, movable, moves, nativeOwned, place, restoreWindow, scanDesktop, transitioning } from "./displays";
+import { generation, keyLabel, profile, settings } from "./profiles";
 import { clearStatus, enabled, ensureWindows, feedback, invalidate, later, notify, scheduleSync } from "./runtime";
 import { chord } from "./shortcuts";
-import { bar, bounds, desktop, liveDocument, tracked, workArea } from "./windowState";
+import { bar, bounds, desktop, liveDocument, nativeWindows, tracked, windowArea } from "./windowState";
 
 // Limit the stylesheet to a watched stream's own document. The outer
 // native frame, if supplied by the OS, is intentionally left alone.
@@ -56,7 +56,7 @@ export function attachBorderless(w: Window) {
         handleToggle(e);
     };
     const maximize = (e: MouseEvent) => {
-        if (isMac || e.button !== 0 || e.altKey) return;
+        if (e.button !== 0 || e.altKey) return;
         const target = e.target as Element | null;
         const button = target?.closest?.('[class*="winButtonMinMax_"]');
         if (!button?.closest(bar)) return;
@@ -69,13 +69,13 @@ export function attachBorderless(w: Window) {
     doc.addEventListener("fullscreenchange", fullscreenChanged);
     w.addEventListener("keydown", keys, true);
     w.addEventListener("dblclick", doubleClick, true);
-    if (!isMac) w.addEventListener("click", maximize, true);
+    w.addEventListener("click", maximize, true);
     return (refresh = false) => {
         active = false;
         doc.removeEventListener("fullscreenchange", fullscreenChanged);
         w.removeEventListener("keydown", keys, true);
         w.removeEventListener("dblclick", doubleClick, true);
-        if (!isMac) w.removeEventListener("click", maximize, true);
+        w.removeEventListener("click", maximize, true);
         if (!w.closed && ownsFullscreen && mount && doc.fullscreenElement === mount) {
             if (refresh) domOwned.set(w, mount);
             else void doc.exitFullscreen().catch(() => {});
@@ -171,7 +171,7 @@ export async function fullscreen(w: Window, local = false) {
     const cancel = (e: KeyboardEvent) => {
         if (e.key === "Escape" && !doc.fullscreenElement) restoreWindow(w);
     };
-    try { place(w, workArea(w.screen)); } catch { /* Still offer the activation button. */ }
+    try { place(w, windowArea(w)); } catch { /* Still offer the activation button. */ }
     expanded.set(w, { area, cancel });
     w.addEventListener("keydown", cancel, true);
     invalidate();
