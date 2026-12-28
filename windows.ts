@@ -22,16 +22,31 @@ function watchWindow(tile: Tile, w: Window) {
     const db = "StreamWindows:v1:" + account;
     const custom = planned.get(tile.key);
     const first = !initialized.has(w);
+    let alive = true, historyReady = false;
     if (ready) initialized.add(w);
     const friend = profile.options.profiles ? profile.friends.find(x => x.owner === slotOwner(tile)) : undefined;
     if (custom || (first && friend)) {
         planned.delete(tile.key);
         const slot = custom?.slot ?? friend!;
-        // Explicit pinning may arrive before or after the popout document mounts.
-        putSlot(tile, !custom && pinned.has(tile.key) ? { ...slot, pin: pinned.get(tile.key)! } : slot, !settings.store.autoTile, custom?.request);
+        const apply = () => {
+            // Explicit pinning may arrive before or after the popout document mounts.
+            const target = !custom && pinned.has(tile.key) ? { ...slot, pin: pinned.get(tile.key)! } : slot;
+            putSlot(tile, target, !settings.store.autoTile, custom?.request);
+        };
+        if (custom?.waiting && custom.waiting !== w) custom.request?.complete(false);
+        else if (custom?.request && desktop()?.split) {
+            // Join the first scan after trackWindows registers all the new
+            // documents. It identifies the owned windows and their margins.
+            const { request } = custom;
+            const placement = placements.get(w), move = moves.get(w);
+            void Promise.resolve().then(() => scanDesktop(true)).then(() => {
+                if (!alive || getWindow(tile) !== w || placements.get(w) !== placement || moves.get(w) !== move)
+                    return request.complete(false);
+                apply();
+            });
+        } else apply();
     }
     const remember = settings.store.remember && !settings.store.autoTile && !friend;
-    let alive = true, historyReady = false;
     let last = bounds(w), written = false;
     type Layout = Record<string, Area>;
     const save = (force = false) => {

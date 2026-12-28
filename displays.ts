@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { trace } from "./diagnostics";
-import { type Area, constrain, correctedSize, displayFor, focusAreas, sameArea, scaleArea, type Slot, slotOwner, snapArea, type Tile, valid } from "./layout";
+import { type Area, constrain, correctedSize, displayFor, focusAreas, sameArea, scaleArea, type Slot, slotOwner, snapArea, template, type Tile, valid } from "./layout";
 import { generation, profile } from "./profiles";
 import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
 import { watched } from "./video";
@@ -202,12 +202,16 @@ export function movable(w: Window) {
 export const moves = new WeakMap<Window, object>();
 export const placements = new WeakMap<Window, Area>();
 export const pendingSizes = new WeakMap<Window, Area>();
-export function place(w: Window, a: Area) {
+function beginPlacement(w: Window, a: Area) {
     if (!movable(w) || !valid(a)) return false;
     displaced.delete(w);
     moves.delete(w);
     placements.set(w, a);
     pendingSizes.delete(w);
+    return true;
+}
+export function place(w: Window, a: Area) {
+    if (!beginPlacement(w, a)) return false;
     const before = bounds(w);
     // moveTo can forward Chromium's outer size, including invisible margins,
     // even when Electron already has the requested width and height.
@@ -240,13 +244,9 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         try { return place(w, target); }
         catch { return canCross && current(); } // A rejected renderer move can still use the display helper.
     }
-    if (!send()) {
-        finish(false);
-        return false;
-    }
     // resizeTo and moveTo can commit independently. Wait for a stable
     // measurement, then compensate once. Never chase a subsequent drag.
-    let last = bounds(w);
+    let last = cell;
     const frameGrace = 5000, correctionPoll = 500;
     type Viewport = Pick<Area, "width" | "height">;
     // A late frame grows the outside without growing the content. Its
@@ -255,6 +255,17 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         return actual.width >= cell.width && actual.height >= cell.height &&
             (actual.width > cell.width || actual.height > cell.height) &&
             w.innerWidth <= client.width && w.innerHeight <= client.height;
+    }
+    // Electron 44 can forward Chromium's invisible margins through moveTo,
+    // growing the content as well as the window. Only compensate the exact
+    // inset from the same native sample, including a work-area size clamp.
+    function forwardedMargins(actual: Area) {
+        const state = nativeWindows.get(w);
+        if (!state?.area || !sameArea(state.area, actual)) return false;
+        const dx = state.observed.width - actual.width, dy = state.observed.height - actual.height;
+        return dx >= 0 && dy >= 0 && (actual.width > cell.width || actual.height > cell.height) &&
+            actual.width === Math.min(cell.width + dx, screen.width) &&
+            actual.height === Math.min(cell.height + dy, screen.height);
     }
     function sourceSized(actual: Area) {
         const scale = (displayScales.get(screen) ?? w.devicePixelRatio) / sourceScale;
@@ -310,11 +321,12 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
 
         canCross = false;
         // Windows can apply resizeTo at the source scale and clamp to the
-        // source work area before moveTo lands. Retry only on first arrival
-        // at the requested origin, for that clamp or a scaled-down rectangle.
+        // source work area before moveTo lands. A DPI transition can also
+        // shift the origin by a frame inset. Only accept that shift on first
+        // arrival, with the size of a source clamp or scaled-down rectangle.
         if (arriving) {
             if (waitingForScale && !sameArea(waitingForScale, actual) && !sameArea(cell, actual)) return finish(false);
-            if (actual.left === cell.left && actual.top === cell.top && sourceSized(actual)) {
+            if (Math.abs(actual.left - cell.left) <= 16 && Math.abs(actual.top - cell.top) <= 8 && sourceSized(actual)) {
                 // Electron can report the destination before Chromium has
                 // updated the work area that limits resizeTo.
                 if (sameArea(workArea(w.screen), origin)) {
@@ -332,7 +344,7 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         }
         // A move or another Apply can reuse the provisional bounds from a
         // previous resize. Verify them even if this send only moved the window.
-        if (!viewport && sameArea(target, actual)) {
+        if (!viewport && (sameArea(target, actual) || sameArea(cell, actual))) {
             const client = { width: w.innerWidth, height: w.innerHeight };
             const settle = 1300;
             last = actual;
@@ -381,7 +393,7 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
             return void later(() => check(remaining - 1, viewport), correctionPoll);
         }
 
-        const frame = frameGrew(actual, viewport);
+        const frame = frameGrew(actual, viewport) || (!viewport && !corrected && clamped && forwardedMargins(actual));
         const unchangedSize = actual.width === before.width && actual.height === before.height;
         const unchangedOrigin = actual.left === before.left && actual.top === before.top;
         if ((unchangedSize && (actual.width !== cell.width || actual.height !== cell.height))
@@ -408,6 +420,31 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         last = bounds(w);
         if (request) later(() => check(6), 200);
     }
+    // A renderer move with invisible margins can cross the seam before
+    // verification runs. Let Electron set a named half in one operation.
+    const api = desktop(), state = nativeWindows.get(w);
+    if (api?.split && id != null && state?.area &&
+        (state.observed.width > state.area.width || state.observed.height > state.area.height)) {
+        const half = template(screen, "Side by side").findIndex(area => sameArea(area, cell));
+        if (half !== -1) {
+            if (!beginPlacement(w, target)) {
+                finish(false);
+                return false;
+            }
+            positions.set(w, { last: before, settleUntil: Date.now() + 600 });
+            void api.split(state.key, state.id, id, half === 0 ? "left" : "right").then(ok => {
+                if (!current()) return;
+                if (!ok || nativeWindows.get(w)?.id !== state.id) return finish(false);
+                later(() => check(6), 200);
+            }, () => { if (current()) finish(false); });
+            return true;
+        }
+    }
+    if (!send()) {
+        finish(false);
+        return false;
+    }
+    last = bounds(w);
     later(() => check(6), 200);
     return true;
 }

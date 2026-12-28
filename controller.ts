@@ -241,7 +241,18 @@ function applyPreset(p: Preset) {
     for (const [key, plan] of planned) if (plan.request) planned.delete(key);
     for (const [t, slot] of matches) {
         const w = getWindow(t);
-        if (w && movable(w)) {
+        // Discord can expose a popout before its document mounts. Let
+        // watchWindow consume the slot once it can measure the window.
+        if (w && !liveDocument(w)?.getElementById("app-mount")) {
+            const plan = { slot, request, waiting: w };
+            planned.set(t.key, plan);
+            scheduleSync();
+            later(() => {
+                if (planned.get(t.key) !== plan) return;
+                planned.delete(t.key);
+                request.complete(false);
+            }, 5000);
+        } else if (w && movable(w)) {
             initialized.add(w);
             putSlot(t, slot, true, request);
         }

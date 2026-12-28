@@ -8,6 +8,9 @@ import type { DesktopWindow } from "./windowState";
 const prefix = "DISCORD_CALL_TILE_POPOUT_";
 const observed = new WeakMap<WebContents, () => void>();
 const children = new WeakMap<BrowserWindow, { parent: WebContents; key: string; }>();
+// Only splits with a Windows frame outside the client need this conversion.
+// Keep the origin, never the requested size, so a later resize stays observable.
+const splitOrigins = new WeakMap<BrowserWindow, { x: number; y: number; }>();
 
 function parentOf(event: IpcMainInvokeEvent) {
     const parent = event.sender;
@@ -58,14 +61,18 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[]) {
     if (keys.length) for (const [key, win] of match(parent, keys)) {
         if (!win) continue;
         const rect = win.getBounds();
+        const origin = splitOrigins.get(win);
+        const framed = origin && rect.x === origin.x && rect.y === origin.y;
+        if (origin && !framed) splitOrigins.delete(win);
+        const border = framed ? 1 : 0;
         windows.push({
             key, id: win.id, full: win.isFullScreen(), pinned: win.isAlwaysOnTop(), minimized: win.isMinimized(),
             display: screen.getDisplayMatching(rect).id,
-            area: { left: rect.x, top: rect.y, width: rect.width, height: rect.height }
+            area: { left: rect.x - border, top: rect.y, width: rect.width + 2 * border, height: rect.height + border }
         });
     }
     return {
-        build: "SW_NATIVE_125_RELEASE",
+        build: "SW_NATIVE_126_RELEASE",
         displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
             id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),
@@ -84,6 +91,40 @@ export function pin(event: IpcMainInvokeEvent, key: string, id: number, value: b
     if (typeof value !== "boolean") throw Error("Invalid pin state.");
     if (win.isAlwaysOnTop() !== value) win.setAlwaysOnTop(value);
     return win.isAlwaysOnTop();
+}
+
+// Chromium can forward invisible margins between resizeTo and moveTo.
+// Compute both halves here and commit position and size together.
+export function split(event: IpcMainInvokeEvent, key: string, id: number, display: number, side: "left" | "right") {
+    const win = target(event, key, id);
+    const destination = screen.getAllDisplays().find(d => d.id === display);
+    if (!destination || (side !== "left" && side !== "right") || win.isFullScreen() || win.isMinimized()) return false;
+    const area = destination.workArea;
+    const edge = Math.round(area.width / 2);
+    const x = side === "left" ? 0 : edge;
+    const width = side === "left" ? edge : area.width - edge;
+    // The helper is called for Chromium's extended margins. For a frameless
+    // popout Windows paints a further one-DIP edge outside getBounds() on
+    // the left, right and bottom. Keep that edge inside the assigned half.
+    const rect = win.getBounds(), content = win.getContentBounds();
+    // Rounding on a scaled source can differ by one DIP on each edge.
+    const border = Math.abs(content.width - rect.width) <= 2 && Math.abs(content.height - rect.height) <= 2 ? 1 : 0;
+    if (width - 2 * border < 180 || area.height - border < 100) return false;
+    const origin = { x: area.x + x + border, y: area.y };
+    const bounds = { ...origin, width: width - 2 * border, height: area.height - border };
+    const crossing = screen.getDisplayMatching(rect).scaleFactor !== destination.scaleFactor;
+    if (win.isMaximized()) win.unmaximize();
+    win.setBounds(bounds);
+    // Windows can synchronously rescale the first write using the old DPI.
+    // Reassert the size once on arrival, before a later drag can intervene.
+    if (crossing) {
+        const actual = win.getBounds();
+        if (screen.getDisplayMatching(actual).id === display &&
+            (actual.width !== bounds.width || actual.height !== bounds.height)) win.setBounds(bounds);
+    }
+    if (border) splitOrigins.set(win, origin);
+    else splitOrigins.delete(win);
+    return true;
 }
 
 export async function move(event: IpcMainInvokeEvent, key: string, id: number, display: number) {

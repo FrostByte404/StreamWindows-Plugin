@@ -84,6 +84,7 @@ export type DesktopWindow = {
 type Desktop = {
     snapshot(keys: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
     move(key: string, id: number, display: number): Promise<boolean>;
+    split?(key: string, id: number, display: number, side: "left" | "right"): Promise<boolean>;
     pin?(key: string, id: number, value: boolean): Promise<boolean>;
     fullscreen(key: string, id: number, full: boolean): Promise<boolean | { full: boolean; changed: boolean; }>;
     detach?(): Promise<void>;
@@ -164,7 +165,7 @@ export function requestPin(t: Tile, value: boolean) {
 
 // Completion belongs to this particular Apply, never to a persisted slot.
 export type LayoutRequest = { current(): boolean; recheck(): void; complete(placed: boolean): void; };
-export const planned = new Map<string, { slot: Slot; request?: LayoutRequest; }>();
+export const planned = new Map<string, { slot: Slot; request?: LayoutRequest; waiting?: Window; }>();
 export const initialized = new WeakSet<Window>();
 
 export function clearReturning() { returning = new WeakSet(); }
