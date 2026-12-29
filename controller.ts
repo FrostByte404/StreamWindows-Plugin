@@ -5,7 +5,7 @@ import { closeModal, Menu, openModal, React, ReactDOM } from "@webpack/common";
 
 import { beginDrag, changeLevel, clearAudio, endDrag, mixer, mixMode, mute, needsAudioPolling, resetAudioLookup, saveLevel, slideLevel, syncAudio, temporary, volumeControls } from "./audio";
 import { checking, checkUpdates, diagnosticReport, health, log, missing, releasePage, stopDiagnostics, trace, updateStatus } from "./diagnostics";
-import { activeDisplayList, adjust, checkFocus, delayedWindows, desktopAreas, detectDisplays, endFocus, expanded, focusMode, focusView, fullScreen, isPinned, minimized, monitors, movable, moveToDisplay, place, positions, putSlot, resetDisplays, scanDesktop, setPin, snapshot, updateDisplays } from "./displays";
+import { activeDisplayList, adjust, checkFocus, delayedWindows, desktopAreas, detectDisplays, endFocus, expanded, focusMode, focusView, fullScreen, isPinned, minimized, monitors, movable, moveToDisplay, moves, place, placements, positions, putSlot, resetDisplays, scanDesktop, setPin, snapshot, updateDisplays } from "./displays";
 import { fullscreen } from "./fullscreen";
 import { type Area, customSlot, displayFor, exportLayout, importLayout, matchSlots, sameArea, scaleArea, type Slot, slotOwner, template, type Tile, valid } from "./layout";
 import { checkLayers, clearLayers, inlineHosts, inlineObserver, scanInline, stopInline, syncInline, syncLayers } from "./overlays";
@@ -13,9 +13,9 @@ import { account, applyBehavior, behavior, closeProfile, type Command, currentAc
 import { clearStatus, clearTimers, disableRuntime, enabled, failures, feedback, invalidate, later, managerKey, notify, resetPulse, revision, safely, scheduleSync, setManagerKey, startRuntime, status, subscribe } from "./runtime";
 import { binding, handleShortcut } from "./shortcuts";
 import { Manager } from "./ui";
-import { cameraGapUntil, incompleteCameras, reconnecting, resetVideo, titleFor, voiceChannel, watched } from "./video";
-import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, storedWindow, tracked, windowArea } from "./windowState";
-import { afterFirstMeasurement, cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, layoutAvailability, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
+import { cameraGapUntil, incompleteCameras, resetVideo, titleFor, voiceChannel, watched } from "./video";
+import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, liveDocument, measureScreens, nativeWindows, pending, pinned, planned, poppedOut, returning, sameValues, storedWindow, tracked, windowArea } from "./windowState";
+import { afterFirstMeasurement, cancelledOpens, cancelOpening, cancelTiling, closedShares, historySaves, initialGrid, layoutAvailability, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
 
 function run(command: Command, selected?: Tile) {
     if (!enabled) return;
@@ -192,9 +192,16 @@ export function queueAutoOpen(streamKey: string) {
 let tickId: number | undefined, period = 0;
 
 function captureLayout() {
-    const open = returnTargets(watched()).filter(t => getWindow(t));
-    const slots = open.map(snapshot).filter((x): x is Slot => !!x);
-    return { slots, skipped: open.length - slots.length };
+    const slots: Slot[] = [];
+    let skipped = 0;
+    for (const t of returnTargets(watched())) {
+        const w = getWindow(t);
+        if (!w) continue;
+        const slot = snapshot(t, w);
+        if (slot) slots.push(slot);
+        else skipped++;
+    }
+    return { slots, skipped };
 }
 function currentSlots() {
     return captureLayout().slots;
@@ -282,28 +289,37 @@ const recovery = new Map<string, { slot: Slot; channel: string; last: number; in
 function recover(tiles: Tile[], now: number) {
     if (!profile.options.restore || health().length) return recovery.clear();
     const channel = voiceChannel();
-    for (const [owner, item] of recovery) {
-        if (item.channel !== channel || now - item.last > 120000) { recovery.delete(owner); continue; }
-        if (incompleteCameras.has(tiles) && owner.startsWith("camera:")) continue;
-        const t = tiles.find(x => slotOwner(x) === owner);
-        if (!t || reconnecting(t)) {
-            item.interrupted = true;
-        } else if (!getWindow(t) && !detached(t)) {
-            if (item.interrupted && !pending.has(t.key)) {
-                recovery.delete(owner);
-                planned.set(t.key, { slot: item.slot });
-                trace("Restoring a resumed stream");
-                open(t, item.slot.pin);
-            } else if (now - item.last > 1500) recovery.delete(owner);
-        }
+    const active = new Map<string, Tile>();
+    for (const tile of tiles) {
+        const owner = slotOwner(tile);
+        // Drop the previous restore request. A new window can be measurable
+        // before Discord finishes opening it, so keep its first snapshot.
+        const cancelled = cancelledOpens.has(tile.key);
+        if (cancelled || pending.has(tile.key)) recovery.delete(owner);
+        if (!cancelled && !tile.reconnecting) active.set(owner, tile);
     }
-    for (const t of tiles) {
-        const slot = snapshot(t);
-        const w = getWindow(t);
-        const original = w && focusView?.originals.get(w);
-        if (original && slot) slot.area = original;
-        if (slot && !reconnecting(t))
-            recovery.set(slotOwner(t), { slot, channel: t.channelId, last: now, interrupted: false });
+    const camerasMissing = incompleteCameras.has(tiles);
+    for (const [owner, item] of recovery) {
+        if (item.channel !== channel || now - item.last > 120000) recovery.delete(owner);
+        else if (!active.has(owner) && !(camerasMissing && owner.startsWith("camera:"))) item.interrupted = true;
+    }
+    for (const [owner, tile] of active) {
+        const w = getWindow(tile);
+        if (w) {
+            const slot = snapshot(tile, w);
+            if (!slot) continue;
+            slot.area = focusView?.originals.get(w) ?? slot.area;
+            recovery.set(owner, { slot, channel: tile.channelId, last: now, interrupted: false });
+            continue;
+        }
+        const item = recovery.get(owner);
+        if (!item || (tile.camera && camerasMissing) || poppedOut(tile)) continue;
+        if (item.interrupted) {
+            recovery.delete(owner);
+            planned.set(tile.key, { slot: item.slot });
+            trace("Restoring a resumed stream");
+            open(tile, item.slot.pin);
+        } else if (now - item.last > 1500) recovery.delete(owner);
     }
 }
 
@@ -318,7 +334,9 @@ function renderLayers() {
 
 function syncWindows(tiles = watched()) {
     const result = trackWindows(tiles);
-    if (result) publish(tiles, result.windows, result.changed);
+    if (!result) return;
+    publish(tiles, result.windows, result.changed);
+    return result.windows;
 }
 function openProfile() {
     resetVideo();
@@ -339,7 +357,7 @@ function publish(tiles: Tile[], windows: Map<string, Window | undefined>, force 
             ids.add(t.participantId);
             ids.add(t.ownerId);
         }
-        next.push(t.key, !!w, outside, w && isPinned(t), !!(w && fullScreen(w)),
+        next.push(t.key, !!w, outside, w && isPinned(t, w), !!(w && fullScreen(w)),
             w && movable(w), w?.outerWidth, w?.outerHeight, w?.screenX, w?.screenY);
     }
     syncInline(ids);
@@ -377,6 +395,8 @@ function refreshState() {
     if (!account) return resetPulse();
     const tiles = watched();
     const now = Date.now();
+    if (managerKey && priorityRequested && now - managerOpened >= 1000 && typeof document !== "undefined" &&
+        !document.getElementById("vc-stream-windows-manager")) managerPriority(false);
     // After a long sleep, give previously live streams one recovery window.
     // Already interrupted shares retain their original timeout.
     if (lastPulse && now - lastPulse > 30000) {
@@ -387,14 +407,14 @@ function refreshState() {
     checkFocus(tiles);
     recover(tiles, now);
     syncCameras(tiles);
-    syncWindows(tiles);
+    const windows = syncWindows(tiles);
     updateDisplays();
     syncAudio(tiles);
     resetPulse();
-    if (!settings.store.autoTile && (profile.options.snap || profile.options.aspect)) {
-        const windows = tiles.map(getWindow).filter((w): w is Window => !!w);
+    if (windows && !settings.store.autoTile && (profile.options.snap || profile.options.aspect)) {
         const areas = new Map<Window, Area>();
-        for (const w of windows) {
+        for (const w of windows.values()) {
+            if (!w) continue;
             if (movable(w)) areas.set(w, bounds(w));
             else positions.delete(w);
         }
@@ -407,7 +427,7 @@ function refreshState() {
 function updatePolling() {
     const moving = !settings.store.autoTile && (profile.options.snap || profile.options.aspect);
     const audio = needsAudioPolling();
-    const statusNeeded = unmountedWindows.size || cancelledOpens.size || (cameraGapUntil > Date.now() && tracked.size) || (moving || activeDisplayList() || desktop() || profile.options.restore) && tracked.size
+    const statusNeeded = unmountedWindows.size || cancelledOpens.size || closedShares.size || (cameraGapUntil > Date.now() && tracked.size) || (moving || activeDisplayList() || desktop() || profile.options.restore) && tracked.size
         || recovery.size || pending.size || managerKey || focusView || delayedWindows.size || audio;
     const needed = enabled && account && IS_DISCORD_DESKTOP && (statusNeeded || historySaves.size);
     const ms = !needed ? 0 : !statusNeeded ? (profile.options.eco ? 2400 : 900)
@@ -432,7 +452,14 @@ type Setting = keyof typeof options | "autoTile" | "autoOpen" | "shortcuts" | "b
 let managerOpened = 0;
 let managerSession = 0;
 
+let priorityRequested = false;
+function managerPriority(open: boolean) {
+    if (!open && !priorityRequested) return;
+    priorityRequested = open;
+    void desktop()?.manager?.(open, open ? [...tracked.keys()] : []).catch(() => trace("Could not raise Stream Manager"));
+}
 function closeManager() {
+    managerPriority(false);
     const key = managerKey;
     setManagerKey();
     if (key) closeModal(key);
@@ -444,7 +471,10 @@ export function openManager(): void {
     if (managerKey) {
         // A Discord remount can discard the modal without its close callback.
         // Allow time for the opening animation before treating it as stale.
-        if (typeof document === "undefined" || document.getElementById("vc-stream-windows-manager")) return;
+        if (typeof document === "undefined" || document.getElementById("vc-stream-windows-manager")) {
+            managerPriority(true);
+            return;
+        }
         const remaining = 1000 - (Date.now() - managerOpened);
         if (remaining > 0) {
             const session = managerSession;
@@ -488,12 +518,14 @@ function showManager() {
         onCloseRequest: requestClose,
         onCloseCallback() {
             if (managerSession !== session) return;
+            managerPriority(false);
             setManagerKey();
             resetPulse();
             recoverLayers();
         }
     });
     setManagerKey(key);
+    managerPriority(true);
     managerOpened = Date.now();
     recoverLayers();
     resetPulse();
@@ -503,15 +535,13 @@ function changeSetting(key: Setting, value: boolean) {
     if (key === "audio" && !value) clearAudio();
     if (key === "autoTile") endFocus();
     if (key === "autoCameras") liveCameras = new Set(value ? watched().filter(t => t.camera).map(t => t.key) : []);
-    if (Object.hasOwn(options, key)) {
-        profile.options[key as keyof typeof options] = value;
-        persist();
-    } else {
+    if (Object.hasOwn(options, key)) profile.options[key as keyof typeof options] = value;
+    else {
         applyBehavior({ ...behavior(), [key]: value });
         if (key === "autoOpen" && !value) automatic.clear();
-        persist();
-        if (key === "borderless" || key === "remember" || key === "autoTile") refreshWindows();
     }
+    persist();
+    if (key === "borderless" || key === "remember" || key === "autoTile" || key === "profiles") refreshWindows();
     if (key === "autoTile" || key === "snap" || key === "aspect") {
         for (const { w } of tracked.values()) positions.delete(w);
         if (key !== "aspect" && tracked.size) void scanDesktop(true);
@@ -520,7 +550,6 @@ function changeSetting(key: Setting, value: boolean) {
     if (key === "audio" && value) syncAudio(watched(), true);
     if (key === "restore" && !value) recovery.clear();
     if (key === "debug" && !value) log.length = 0;
-    if (key === "profiles") refreshWindows();
     resetPulse();
     scheduleSync();
     invalidate();
@@ -582,6 +611,9 @@ const model = {
     labels, defaults, keyLabel, binding, changeSetting, notify: feedback, clearStatus, openManager,
     watched, detached, getWindow, liveDocument, titleFor, slotOwner, bounds, windowArea, minimized, movable, layoutAvailability, isPinned, setPin, fullscreen, fullScreen,
     expanded: (w: Window) => expanded.has(w),
+    gripPlacement(w: Window) {
+        return nativeWindows.get(w)?.attached ? false : placements.get(w) ?? moves.get(w);
+    },
     borderlessCSS, fullscreenCSS: bar + " { display: none !important; }", grip, monitors, detectDisplays, moveToDisplay, changeLevel, mute, saveLevel, mixMode,
     focusMode, endFocus,
     get focused() { return focusView?.key; },

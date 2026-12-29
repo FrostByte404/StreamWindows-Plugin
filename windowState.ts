@@ -81,14 +81,15 @@ export function workArea(s: Screen): Area {
 // Keep IDs in memory only. Portable layouts contain rectangles, never IDs.
 export type DesktopWindow = {
     key: string; id: number; full: boolean; pinned?: boolean;
-    minimized?: boolean; area?: Area; display?: number; attached?: boolean; detachedFrom?: Area;
+    supportsStreamWindowSplit?: boolean; splitBorder?: number; minimized?: boolean; area?: Area; display?: number; attached?: boolean; detachedFrom?: Area; detachment?: number;
 };
 type Desktop = {
     snapshot(keys: string[], cameras?: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
     move(key: string, id: number, display: number): Promise<boolean>;
-    split?(key: string, id: number, display: number, cell: Split): Promise<boolean>;
+    split?(key: string, id: number, display: number, cell: Split, resizeFrame?: boolean): Promise<boolean>;
     pin?(key: string, id: number, value: boolean): Promise<boolean>;
     fullscreen(key: string, id: number, full: boolean): Promise<boolean | { full: boolean; changed: boolean; }>;
+    manager?(open: boolean, keys: string[]): Promise<void>;
     detach?(): Promise<void>;
 };
 export function desktop(): Desktop | undefined {

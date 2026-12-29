@@ -107,7 +107,7 @@ function IconButton({ label, icon, pressed, onClick }: {
 }
 
 function WindowButtons({ model: m, tile, w, floating }: StreamProps & { w: Window; floating?: boolean; }) {
-    const pin = m.isPinned(tile), full = m.fullScreen(w), expanded = m.expanded(w);
+    const pin = m.isPinned(tile, w), full = m.fullScreen(w), expanded = m.expanded(w);
     return <>
         <IconButton label={pin ? "Unpin" : "Pin"} icon="pin" pressed={pin}
             onClick={() => m.act(() => m.setPin(tile, !pin))} />
@@ -177,7 +177,7 @@ function Card(props: CardProps) {
     const area = w && m.bounds(w);
     return React.useMemo(() => <StreamCard {...props} area={area} />, [
         t.key, owner, m.titleFor(owner), w, area?.width, area?.height, props.display, screens, single,
-        w && m.fullScreen(w), w && m.expanded(w), w && m.minimized(w), w && m.movable(w), w && m.isPinned(t), props.canFocus,
+        w && m.fullScreen(w), w && m.expanded(w), w && m.minimized(w), w && m.movable(w), w && m.isPinned(t, w), props.canFocus,
         !w && m.detached(t), !w && m.opening(t), m.focused === t.key, m.profile.friends.some(s => s.owner === owner),
         m.options.audio, m.level(t), m.solo === t.key, m.mixing, m.channelCount
     ]);
@@ -588,7 +588,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.2.9" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.2.10" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>
@@ -632,7 +632,7 @@ function PageContent({ page, model: m, draft, edit, design }: Props & Design & {
             </label>
         </>;
         case "Windows": return <>
-            {toggle("snap", "Snap to edges", "Align edges within 12 pixels. Drag a camera to a stream corner to keep it above the stream.")}
+            {toggle("snap", "Snap to edges", "Align edges within 12 pixels. Drag a camera within 32 pixels of a stream corner to keep it above the stream.")}
             {toggle("aspect", "Match video shape", "Fit the video ratio after a resize. Uses 16:9 until video dimensions load.")}
             {toggle("remember", "Remember each call", "Restore the last window position and size for each video.")}
             <button onClick={() => void m.detectDisplays()}>Find displays</button>
@@ -748,7 +748,7 @@ const launcherCSS = `
 .vc-sw-launch:focus-visible {outline:2px solid white; outline-offset:2px}
 `;
 
-function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip") {
+function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip", model?: Model) {
     const [idle, setIdle] = useState(false);
     React.useEffect(() => {
         if (!host) return;
@@ -759,23 +759,42 @@ function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip") 
         const interval = grip ? 100 : delay;
         const target = grip ? host.ownerDocument : host;
         let timer: number | undefined;
-        let deadline = 0;
+        let deadline = 0, nativeDrag = false;
+        const placement = () => model?.gripPlacement?.(view);
+        let lastPlacement = placement();
+        const hidden = () => {
+            const node = model && host.ownerDocument.getElementById(model.grip);
+            return node && view.getComputedStyle(node).display === "none";
+        };
         let x: number, y: number;
         const onIdle = () => {
             const now = view.performance.now();
-            // A native drag consumes pointer events. Sample its position only
-            // while the grip is visible, so a short drag cannot double the wait.
-            if (grip && (view.screenX !== x || view.screenY !== y)) {
+            // Windows consumes pointer events during a native drag, even when
+            // the user pauses and resumes with the mouse button still down.
+            const current = placement();
+            const moved = grip && (view.screenX !== x || view.screenY !== y);
+            if (grip && (current === false || lastPlacement !== current)) {
+                // Layout commands and cameras following their share can move
+                // a focused window without the user dragging its handle.
+                // Electron releases a snapped camera before the next desktop
+                // snapshot. Keep watching through that first drag away.
+                nativeDrag = current === false ? nativeDrag || moved : lastPlacement === false && nativeDrag;
+                lastPlacement = current;
+                x = view.screenX;
+                y = view.screenY;
+            } else if (moved && view.document.hasFocus()) {
                 x = view.screenX;
                 y = view.screenY;
                 deadline = now + delay;
+                nativeDrag = true;
+                setIdle(false);
             }
             const remaining = deadline - now;
             if (remaining > 0) {
                 timer = view.setTimeout(onIdle, Math.min(interval, remaining));
                 return;
             }
-            timer = undefined;
+            timer = nativeDrag && now - deadline < 10000 && view.document.hasFocus() && !hidden() ? view.setTimeout(onIdle, 200) : undefined;
             setIdle(true);
         };
         const hide = () => {
@@ -785,10 +804,21 @@ function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip") 
         };
         // Pointer movements only extend the deadline. Keep one timer per active
         // video and avoid rendering or resetting a timer on every mouse event.
+        const release = () => { nativeDrag = false; };
         const reveal = () => {
-            deadline = view.performance.now() + delay;
+            if (timer == null && hidden()) return;
+            const now = view.performance.now();
+            // A release can clear nativeDrag while the idle position poll
+            // is still pending. Don't extend a hidden handle's deadline.
+            if (timer != null && (nativeDrag || (grip && now >= deadline))) {
+                view.clearTimeout(timer);
+                timer = undefined;
+            }
+            release();
+            deadline = now + delay;
             if (timer != null) return;
             if (grip) {
+                lastPlacement = placement();
                 x = view.screenX;
                 y = view.screenY;
             }
@@ -797,7 +827,10 @@ function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip") 
         };
         reveal();
         target.addEventListener("pointermove", reveal, true);
-        if (!grip) {
+        if (grip) {
+            target.addEventListener("pointerup", release, true);
+            view.addEventListener("blur", release);
+        } else {
             host.addEventListener("pointerenter", reveal);
             host.addEventListener("pointerdown", reveal, true);
             host.addEventListener("pointerleave", hide);
@@ -806,14 +839,17 @@ function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip") 
         return () => {
             view.clearTimeout(timer);
             target.removeEventListener("pointermove", reveal, true);
-            if (!grip) {
+            if (grip) {
+                target.removeEventListener("pointerup", release, true);
+                view.removeEventListener("blur", release);
+            } else {
                 host.removeEventListener("pointerenter", reveal);
                 host.removeEventListener("pointerdown", reveal, true);
                 host.removeEventListener("pointerleave", hide);
                 view.removeEventListener("blur", hide);
             }
         };
-    }, [host, control]);
+    }, [host, control, model]);
     return idle;
 }
 
@@ -841,7 +877,7 @@ function ManagerButton({ model: m, host, w }: Props & { host: HTMLElement; w?: W
 function PopoutControls({ tile, model: m, host, w }: StreamProps & { host: HTMLElement; w: Window; }) {
     const floating = m.options.floating;
     const full = m.fullScreen(w);
-    const gripIdle = usePointerIdle(m.config.borderless && !full ? host : null, "grip");
+    const gripIdle = usePointerIdle(m.config.borderless && !full ? host : null, "grip", m);
     const [hover, setHover] = useState(false);
     const [dragging, setDragging] = useState(false);
     // Observe proximity without covering the video with a transparent hit target.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-export type Tile = { channelId: string; participantId: string; ownerId: string; key: string; camera?: boolean; };
+export type Tile = { channelId: string; participantId: string; ownerId: string; key: string; camera?: boolean; reconnecting?: boolean; };
 
 // Existing saved layouts use the unmodified owner ID for screen shares.
 // Camera assignments have a separate local key and are also stripped on export.

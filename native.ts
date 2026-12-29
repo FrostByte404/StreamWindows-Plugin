@@ -3,7 +3,7 @@
 // code or a free-standing BrowserWindow ID from the renderer.
 import { BrowserWindow, type IpcMainInvokeEvent, screen, type WebContents } from "electron";
 
-import { type Area, grid, maxGridCount, snapDistance, type Split, template, valid } from "./layout";
+import { type Area, grid, maxGridCount, type Split, template, valid } from "./layout";
 import type { DesktopWindow } from "./windowState";
 
 const prefix = "DISCORD_CALL_TILE_POPOUT_";
@@ -11,7 +11,26 @@ const observed = new WeakMap<WebContents, () => void>();
 const children = new WeakMap<BrowserWindow, { parent: WebContents; key: string; }>();
 // Only splits with a Windows frame outside the client need this conversion.
 // Keep the origin, never the requested size, so a later resize stays observable.
-const splitOrigins = new WeakMap<BrowserWindow, { x: number; y: number; }>();
+const splitOrigins = new WeakMap<BrowserWindow, { x: number; y: number; border: number; }>();
+// Windows 11 can show the desktop through two translucent resize borders,
+// even when their DWM rectangles touch. Keep video and hit regions separate.
+const edges = new WeakMap<BrowserWindow, { parent: WebContents; previous: boolean | string; width: number; height: number; }>();
+function releaseEdge(win: BrowserWindow) {
+    const edge = edges.get(win);
+    if (!edge) return;
+    edges.delete(win);
+    try {
+        if (!win.isDestroyed() && win.getAccentColor() === "#000000") win.setAccentColor(edge.previous);
+    } catch { /* Optional on older desktop clients. */ }
+}
+function tileEdge(parent: WebContents, win: BrowserWindow, width: number, height: number) {
+    if (!win.setAccentColor || !win.getAccentColor) return;
+    try {
+        const previous = edges.get(win)?.previous ?? win.getAccentColor();
+        win.setAccentColor("#000000");
+        edges.set(win, { parent, previous, width, height });
+    } catch { /* Keep verified placement if the OS lacks window accents. */ }
+}
 
 function parentOf(event: IpcMainInvokeEvent) {
     const parent = event.sender;
@@ -29,14 +48,25 @@ function observe(parent: WebContents) {
         if (details.frameName?.startsWith(prefix)) children.set(child, { parent, key: details.frameName });
     };
     parent.on("did-create-window", remember);
-    observed.set(parent, () => parent.removeListener("did-create-window", remember));
+    const stop = () => {
+        observed.delete(parent);
+        parent.removeListener("did-create-window", remember);
+        parent.removeListener("destroyed", stop);
+        parent.removeListener("did-navigate", stop);
+        parent.removeListener("render-process-gone", stop);
+        for (const win of BrowserWindow.getAllWindows()) if (edges.get(win)?.parent === parent) releaseEdge(win);
+    };
+    parent.once("destroyed", stop);
+    parent.once("did-navigate", stop);
+    parent.once("render-process-gone", stop);
+    observed.set(parent, stop);
 }
 
 export function detach(event: IpcMainInvokeEvent) {
     if (event.senderFrame !== event.sender.mainFrame) return;
+    managers.get(event.sender)?.stop();
     stopCameraSnaps(event.sender);
     observed.get(event.sender)?.();
-    observed.delete(event.sender);
 }
 
 // The opener also covers popouts that predate enabling the plugin.
@@ -60,14 +90,91 @@ function match(parent: WebContents, keys: string[]) {
     return found;
 }
 
+// Modal priority is temporary. Never make an ordinary Discord window
+// permanently topmost, or change the pin settings of the videos it covers.
+const managers = new WeakMap<WebContents, { stop(): void; raise(): void; update(windows: Map<string, BrowserWindow | null>): void; }>();
+
+export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]) {
+    const parent = parentOf(event);
+    if (typeof open !== "boolean" || !Array.isArray(keys)) throw Error("Invalid manager state.");
+    managers.get(parent)?.stop();
+    if (!open) return;
+    const host = BrowserWindow.fromWebContents(parent);
+    if (!host || host.webContents !== parent || parent.opener || host.isDestroyed()) return;
+    const main = host;
+    let currentKeys = keys;
+    let raised = false;
+    let activation: ReturnType<typeof setTimeout> | undefined;
+    const update = (windows: Iterable<BrowserWindow | null>) => {
+        if (main.isDestroyed() || main.isMinimized()) return;
+        const a = main.getBounds();
+        const covers = [...windows].some(win => {
+            if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized() || !win.isAlwaysOnTop()) return false;
+            const b = win.getBounds();
+            return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+        });
+        if (covers && !main.isAlwaysOnTop()) {
+            main.setAlwaysOnTop(true);
+            raised = true;
+        } else if (!covers && raised) {
+            main.setAlwaysOnTop(false);
+            raised = false;
+        }
+    };
+    function stop() {
+        if (activation != null) clearTimeout(activation);
+        managers.delete(parent);
+        main.removeListener("blur", stop);
+        main.removeListener("closed", stop);
+        parent.removeListener("did-navigate", stop);
+        parent.removeListener("destroyed", stop);
+        parent.removeListener("render-process-gone", stop);
+        if (raised && !main.isDestroyed()) main.setAlwaysOnTop(false);
+    }
+    if (main.isMinimized()) main.restore();
+    main.show();
+    managers.set(parent, {
+        stop,
+        update(windows) {
+            currentKeys = [...windows.keys()];
+            update(windows.values());
+        },
+        raise() {
+            update(match(parent, currentKeys).values());
+            if (!main.isDestroyed() && main.isVisible() && !main.isMinimized() && main.isFocused()) main.moveTop();
+        }
+    });
+    main.once("blur", stop);
+    main.once("closed", stop);
+    parent.once("did-navigate", stop);
+    parent.once("destroyed", stop);
+    parent.once("render-process-gone", stop);
+    try {
+        update(match(parent, keys).values());
+        main.moveTop();
+        main.focus();
+        // Foreground activation can arrive after focus() returns. Give it
+        // time to settle, but never leave a denied request on top indefinitely.
+        if (!main.isFocused() && managers.get(parent)?.stop === stop) {
+            activation = setTimeout(() => {
+                if (main.isDestroyed() || !main.isFocused()) stop();
+            }, 1500);
+        }
+    } catch (error) {
+        stop();
+        throw error;
+    }
+}
+
 // Only watch a camera while the same Discord frame owns an eligible share.
 // Windows reports will-move for a user's drag, never for Tile or Apply.
-type CameraSnap = { streams: Map<string, BrowserWindow>; stream?: BrowserWindow; detachedFrom?: Area; dispose(): void; };
+type CameraSnap = { streams: Map<string, BrowserWindow>; stream?: BrowserWindow; gesture?: "move" | "resize"; lift?: () => void; borrowed?: boolean; detachedFrom?: Area; detachment?: number; dispose(): void; };
 const cameraSnaps = new WeakMap<WebContents, { cameras: Map<BrowserWindow, CameraSnap>; stop(): void; }>();
 function stopCameraSnaps(parent: WebContents) {
     cameraSnaps.get(parent)?.stop();
 }
 
+const cameraSnapDistance = 32;
 function nearestCorner(camera: BrowserWindow, streams: BrowserWindow[]) {
     const source = camera.getBounds();
     let closest: { stream: BrowserWindow; right: boolean; bottom: boolean; distance: number; } | undefined;
@@ -78,7 +185,7 @@ function nearestCorner(camera: BrowserWindow, streams: BrowserWindow[]) {
         const right = Math.abs(source.x + source.width - rect.x - rect.width);
         const bottom = Math.abs(source.y + source.height - rect.y - rect.height);
         const dx = Math.min(left, right), dy = Math.min(top, bottom);
-        if (dx <= snapDistance && dy <= snapDistance && (!closest || dx + dy < closest.distance))
+        if (dx <= cameraSnapDistance && dy <= cameraSnapDistance && (!closest || dx + dy < closest.distance))
             closest = { stream, right: right < left, bottom: bottom < top, distance: dx + dy };
     }
     return closest;
@@ -88,13 +195,30 @@ function available(win: BrowserWindow) {
     return !win.isDestroyed() && !win.isFullScreen() && !win.isMinimized();
 }
 
+let detachment = 0;
 function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, streams: Map<string, BrowserWindow>): CameraSnap {
-    let dragging = false;
-    let release: (() => void) | undefined;
-    const start = () => { release?.(); dragging = true; };
+    let release: ((transfer?: boolean) => void) | undefined;
+    const start = () => { state.gesture = "move"; };
+    const resize = () => { state.gesture = "resize"; };
+    const resized = () => {
+        if (state.gesture !== "resize") return;
+        state.gesture = undefined;
+        release?.();
+    };
+    function returnPin() {
+        if (state.borrowed && !camera.isDestroyed()) camera.setAlwaysOnTop(false);
+        state.borrowed = false;
+    }
     function finish() {
-        if (!dragging) return;
-        dragging = false;
+        if (state.gesture !== "move") return;
+        state.gesture = undefined;
+        // Keep the temporary pin through the native drag and transfer it
+        // directly to the next corner. An ordinary drop gives it back.
+        release?.(true);
+        try { snap(); }
+        finally { if (!state.stream) returnPin(); }
+    }
+    function snap() {
         if (parent.isDestroyed() || !available(camera) || camera.isMaximized() || camera.getParentWindow()) return;
         // Do not trust a previous scan after a navigation, replacement or
         // duplicate popout. Match the actual windows again on mouse release.
@@ -110,63 +234,89 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
         let placing = false;
         let expected = source;
         const moved = () => {
-            if (placing || !available(camera)) return;
+            if (placing || state.gesture || !available(camera)) return;
             const rect = camera.getBounds();
             if (rect.x !== expected.x || rect.y !== expected.y || rect.width !== expected.width || rect.height !== expected.height) unlink();
         };
+        // Native ownership destroys the camera when a renderer closes its share.
+        // Keep the two windows independent and raise the camera on activation.
+        const lift = () => {
+            if (ownedKey(parent, camera) !== key || ownedKey(parent, stream) !== streamKey) return unlink();
+            if (stream.isAlwaysOnTop() && !camera.isAlwaysOnTop() && available(camera) && !stream.isMinimized()) {
+                camera.setAlwaysOnTop(true);
+                state.borrowed = true;
+            } else if (!stream.isAlwaysOnTop() && state.borrowed) {
+                camera.setAlwaysOnTop(false);
+                state.borrowed = false;
+            }
+            if (available(camera) && camera.isVisible() && !stream.isMinimized()) {
+                camera.moveTop();
+                managers.get(parent)?.raise();
+            }
+        };
         const follow = () => {
             if (ownedKey(parent, camera) !== key || ownedKey(parent, stream) !== streamKey) return unlink();
-            // An existing child follows the owner's fullscreen resize. Only
-            // move the camera, and leave it alone during its own fullscreen.
-            if (stream.isMinimized() || !available(camera)) return;
+            if (state.gesture || stream.isMinimized() || !available(camera)) return;
             const rect = stream.getBounds();
             // Shrink oversized popouts proportionally, keeping a smaller webcam
             // at its original size when the stream grows again.
             const [minWidth, minHeight] = camera.getMinimumSize?.() ?? [0, 0];
-            const minimum = Math.max(Math.max(180, minWidth) / source.width, Math.max(100, minHeight) / source.height);
+            const minimum = Math.max(minWidth / source.width, minHeight / source.height,
+                Math.min(1, Math.max(180 / source.width, 100 / source.height)));
             const scale = Math.max(minimum, Math.min(1, rect.width * 0.4 / source.width, rect.height * 0.4 / source.height));
             const width = Math.round(source.width * scale), height = Math.round(source.height * scale);
             if (width > rect.width || height > rect.height) return unlink();
             placing = true;
             try {
+                releaseEdge(camera);
                 splitOrigins.delete(camera);
                 camera.setBounds({ x: rect.x + (right ? rect.width - width : 0), y: rect.y + (bottom ? rect.height - height : 0), width, height });
                 expected = camera.getBounds();
             } catch { unlink(); }
             finally { placing = false; }
         };
-        function unlink() {
+        const restored = () => {
+            follow();
+            state.lift?.();
+        };
+        function unlink(transfer = false) {
             release = undefined;
             state.stream = undefined;
             // A share can shrink between two snapshots. The last bounds we
             // applied distinguish a drag away from a manual camera resize.
+            state.detachment = ++detachment;
             state.detachedFrom = { left: expected.x, top: expected.y, width: expected.width, height: expected.height };
             stream.removeListener("move", follow);
             stream.removeListener("resize", follow);
-            stream.removeListener("restore", follow);
-            camera.removeListener("restore", follow);
+            stream.removeListener("restore", restored);
+            camera.removeListener("restore", restored);
+            camera.removeListener("leave-full-screen", restored);
             camera.removeListener("move", moved);
             camera.removeListener("resize", moved);
-            stream.removeListener("close", unlink);
+            stream.removeListener("focus", lift);
+            stream.removeListener("always-on-top-changed", lift);
             stream.removeListener("closed", unlink);
-            if (!camera.isDestroyed() && camera.getParentWindow() === stream) {
-                try { camera.setParentWindow(null); } catch { /* Window teardown already started. */ }
-            }
+            state.lift = undefined;
+            if (transfer !== true) returnPin();
         }
-        // A non-modal child stays above this stream without changing either
-        // window's global Pin preference. Unlink before the owner closes.
-        try { camera.setParentWindow(stream); } catch { return; }
         release = unlink;
+        state.lift = lift;
         state.stream = stream;
+        // A new attachment supersedes the previous manual resize baseline.
+        // A later drag must not advertise an older corner's dimensions.
+        state.detachedFrom = undefined;
         stream.on("move", follow);
         stream.on("resize", follow);
-        stream.on("restore", follow);
-        camera.on("restore", follow);
+        stream.on("restore", restored);
+        camera.on("restore", restored);
+        camera.on("leave-full-screen", restored);
         camera.on("move", moved);
         camera.on("resize", moved);
-        stream.on("close", unlink);
+        stream.on("focus", lift);
+        stream.on("always-on-top-changed", lift);
         stream.on("closed", unlink);
         follow();
+        state.lift?.();
     }
     const state: CameraSnap = {
         streams,
@@ -174,11 +324,15 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
             release?.();
             camera.removeListener("will-move", start);
             camera.removeListener("moved", finish);
+            camera.removeListener("will-resize", resize);
+            camera.removeListener("resized", resized);
             camera.removeListener("closed", state.dispose);
         }
     };
     camera.on("will-move", start);
     camera.on("moved", finish);
+    camera.on("will-resize", resize);
+    camera.on("resized", resized);
     camera.on("closed", state.dispose);
     return state;
 }
@@ -234,20 +388,29 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[], cameras: str
     for (const [key, win] of matches) {
         if (!win) continue;
         const rect = win.getBounds();
+        const content = win.getContentBounds?.();
+        const supportsStreamWindowSplit = content && (content.x > rect.x || Math.abs(content.height - rect.height) <= 2);
         const origin = splitOrigins.get(win);
         const framed = origin && rect.x === origin.x && rect.y === origin.y;
-        if (origin && !framed) splitOrigins.delete(win);
-        const border = framed ? 1 : 0;
+        if (origin && !framed && !win.isFullScreen() && !win.isMinimized()) splitOrigins.delete(win);
+        const edge = edges.get(win);
+        if (edge && !win.isFullScreen() && !win.isMinimized() && (!framed || Math.abs(edge.width - rect.width) > 1 || Math.abs(edge.height - rect.height) > 1))
+            releaseEdge(win);
+        const border = framed ? origin.border : 0;
         const snap = cameraSnaps.get(parent)?.cameras.get(win);
         windows.push({
-            key, id: win.id, full: win.isFullScreen(), pinned: win.isAlwaysOnTop(), minimized: win.isMinimized(),
-            ...(snap?.stream ? { attached: true } : snap?.detachedFrom && { detachedFrom: snap.detachedFrom }),
+            key, id: win.id, ...(supportsStreamWindowSplit && { supportsStreamWindowSplit }),
+            ...(border && { splitBorder: border }), full: win.isFullScreen(), pinned: !snap?.borrowed && win.isAlwaysOnTop(), minimized: win.isMinimized(),
+            // Suppress automatic aspect correction until a native resize ends.
+            // During a move the grip still needs to see a manual drag.
+            ...(snap?.stream && snap.gesture !== "move" ? { attached: true } : snap?.detachedFrom && { detachedFrom: snap.detachedFrom, detachment: snap.detachment }),
             display: screen.getDisplayMatching(rect).id,
             area: { left: rect.x - border, top: rect.y, width: rect.width + 2 * border, height: rect.height + border }
         });
     }
+    managers.get(parent)?.update(matches);
     return {
-        build: "SW_NATIVE_129_RELEASE",
+        build: "SW_NATIVE_1210_RELEASE",
         displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
             id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),
@@ -264,8 +427,19 @@ function target(event: IpcMainInvokeEvent, key: string, id: number) {
 export function pin(event: IpcMainInvokeEvent, key: string, id: number, value: boolean) {
     const win = target(event, key, id);
     if (typeof value !== "boolean") throw Error("Invalid pin state.");
+    const parent = event.sender;
+    const snap = cameraSnaps.get(parent)?.cameras.get(win);
+    if (snap) snap.borrowed = false;
     if (win.isAlwaysOnTop() !== value) win.setAlwaysOnTop(value);
-    return win.isAlwaysOnTop();
+    // On Windows, moveTop() can also show a hidden window.
+    if (value && win.isVisible() && !win.isMinimized()) win.moveTop();
+    // Discord can change the flag before our confirmation. Keep borrowers
+    // in sync even when the confirmation itself fires no change event.
+    for (const item of cameraSnaps.get(parent)?.cameras.values() ?? [])
+        if (item.stream === win) item.lift?.();
+    snap?.lift?.();
+    managers.get(parent)?.raise();
+    return !snap?.borrowed && win.isAlwaysOnTop();
 }
 
 function splitCell(area: Area, cell: Split) {
@@ -282,20 +456,21 @@ function splitCell(area: Area, cell: Split) {
 
 // Chromium can forward invisible margins between resizeTo and moveTo.
 // Recompute the cell on the selected display and commit position and size together.
-export function split(event: IpcMainInvokeEvent, key: string, id: number, display: number, cell: Split) {
+export function split(event: IpcMainInvokeEvent, key: string, id: number, display: number, cell: Split, resizeFrame = true) {
     const win = target(event, key, id);
     const destination = screen.getAllDisplays().find(d => d.id === display);
     if (!destination || win.isFullScreen() || win.isMinimized()) return false;
     const { x, y, width, height } = destination.workArea;
     const area = splitCell({ left: x, top: y, width, height }, cell);
     if (!valid(area)) return false;
-    // The helper is called for Chromium's extended margins. For a frameless
-    // popout Windows paints a further one-DIP edge outside getBounds() on
-    // the left, right and bottom. Keep that edge inside the assigned cell.
+    // A regular title frame includes invisible side and bottom margins
+    // inside getBounds. A frameless resize border paints one DIP outside.
     const rect = win.getBounds(), content = win.getContentBounds();
-    // Rounding on a scaled source can differ by one DIP on each edge.
-    const border = Math.abs(content.width - rect.width) <= 2 && Math.abs(content.height - rect.height) <= 2 ? 1 : 0;
-    // valid(area) checks the painted minimum, including this border.
+    const side = content.x - rect.x;
+    const framed = side > 0 && side <= 16 && content.y > rect.y + side &&
+        Math.abs(rect.width - content.width - 2 * side) <= 2;
+    const border = framed ? 1 - side : resizeFrame === true &&
+        Math.abs(content.width - rect.width) <= 2 && Math.abs(content.height - rect.height) <= 2 ? 1 : 0;
     const origin = { x: area.left + border, y: area.top };
     const bounds = { ...origin, width: area.width - 2 * border, height: area.height - border };
     const [minWidth, minHeight] = win.getMinimumSize?.() ?? [0, 0];
@@ -310,8 +485,13 @@ export function split(event: IpcMainInvokeEvent, key: string, id: number, displa
         if (screen.getDisplayMatching(actual).id === display &&
             (actual.width !== bounds.width || actual.height !== bounds.height)) win.setBounds(bounds);
     }
-    if (border) splitOrigins.set(win, origin);
-    else splitOrigins.delete(win);
+    if (border) {
+        splitOrigins.set(win, { ...origin, border });
+        tileEdge(event.sender, win, bounds.width, bounds.height);
+    } else {
+        releaseEdge(win);
+        splitOrigins.delete(win);
+    }
     return true;
 }
 

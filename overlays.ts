@@ -57,17 +57,12 @@ export function syncLayers(m: Model, hosts: HTMLElement[], windows: Iterable<Pop
                 const current = layer;
                 current.observer = new MutationObserver(records => {
                     for (const record of records) {
-                        if (Array.from(record.removedNodes).includes(host)) {
-                            current.dirty = true;
-                            refresh();
-                            return;
-                        }
                         for (const node of Array.from(record.addedNodes)) {
                             if ((node as Element).matches?.(".vc-sw-layer"))
                                 current.observer?.observe(node, { childList: true });
                         }
                         if (Array.from(record.removedNodes).some(node =>
-                            (node as Element).matches?.(".vc-sw-layer") ||
+                            node === host || (node as Element).matches?.(".vc-sw-layer") ||
                             current.expected.some(selector => (node as Element).matches?.(selector)))) {
                             current.dirty = true;
                             refresh();
@@ -83,7 +78,7 @@ export function syncLayers(m: Model, hosts: HTMLElement[], windows: Iterable<Pop
         if (popout) {
             signature.push(config.borderless, config.compactBar, config.floating, m.fullScreen(popout.w), m.expanded(popout.w));
             if (config.floating) {
-                signature.push(m.isPinned(popout.tile), m.profile.opacity, config.audio);
+                signature.push(m.isPinned(popout.tile, popout.w), m.profile.opacity, config.audio);
                 if (config.audio && !popout.tile.camera) signature.push(m.level(popout.tile), m.mixing);
             }
         }
