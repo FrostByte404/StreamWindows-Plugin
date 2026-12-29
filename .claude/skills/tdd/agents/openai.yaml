@@ -1,0 +1,6 @@
+interface:
+  display_name: "Test-Driven Development"
+  short_description: "Build features with behavior-focused tests"
+  default_prompt: "Use $tdd to build this feature one failing test at a time."
+policy:
+  allow_implicit_invocation: false

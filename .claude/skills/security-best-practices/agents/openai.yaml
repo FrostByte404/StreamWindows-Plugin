@@ -1,0 +1,6 @@
+interface:
+  display_name: "Security Best Practices"
+  short_description: "Review code for secure defaults"
+  default_prompt: "Use $security-best-practices to review the security defaults of this project."
+policy:
+  allow_implicit_invocation: false

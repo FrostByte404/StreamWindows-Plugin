@@ -1,0 +1,6 @@
+interface:
+  display_name: "Codebase Design"
+  short_description: "Design simpler, testable module interfaces"
+  default_prompt: "Use $codebase-design to review the module interfaces in this project."
+policy:
+  allow_implicit_invocation: true

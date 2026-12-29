@@ -1,0 +1,6 @@
+interface:
+  display_name: "Context7"
+  short_description: "Look up current library documentation"
+  default_prompt: "Use $find-docs to look up the API in the installed library version."
+policy:
+  allow_implicit_invocation: true

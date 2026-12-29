@@ -1,0 +1,6 @@
+interface:
+  display_name: "Electron Automation"
+  short_description: "Test desktop apps with agent-browser"
+  default_prompt: "Use $electron to test the selected Electron app in a separate test profile."
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Frontend Design"
+  short_description: "Design distinctive and usable interfaces"
+  default_prompt: "Use $frontend-design to design the user interface for this feature."
+policy:
+  allow_implicit_invocation: false
