@@ -5,7 +5,8 @@ import { managerKey } from "./runtime";
 import { voiceChannel } from "./video";
 
 export function chord(e: KeyboardEvent) {
-    const code = e.code || e.key;
+    // Some Windows input tools send a letter without a physical key code.
+    const code = e.code || (/^[a-z]$/i.test(e.key) ? "Key" + e.key.toUpperCase() : e.key);
     if (!code || !/^(Key[A-Z]|Digit[0-9]|Enter|F([1-9]|1[0-9]|2[0-4]))$/.test(code)) return "";
     return [e.ctrlKey && "Ctrl", e.altKey && "Alt", e.shiftKey && "Shift", e.metaKey && "Meta",
         code.replace(/^(Key|Digit)/, "")].filter(Boolean).join("+");

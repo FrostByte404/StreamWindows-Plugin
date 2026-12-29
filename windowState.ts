@@ -140,9 +140,13 @@ export function poppedOut(tile: Tile) {
     catch { fault("isParticipantPoppedOut"); return false; }
 }
 
-export function detached(tile: Tile) {
-    return pending.has(tile.key) || !!getWindow(tile)
-        || poppedOut(tile);
+// A confirmed closed window can outlive the watch in Discord's RTC flags.
+// Keep only its identity until the next window request or call change.
+export const stalePopouts = new Map<string, Tile>();
+
+export function detached(tile: Tile, window: Window | null = getWindow(tile) ?? null) {
+    return pending.has(tile.key) || !!window ||
+        (stalePopouts.get(tile.key)?.ownerId !== tile.ownerId && poppedOut(tile));
 }
 
 export const firstBounds = new WeakMap<Window, Area>();

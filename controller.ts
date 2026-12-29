@@ -190,6 +190,7 @@ export function queueAutoOpen(streamKey: string) {
 }
 
 let tickId: number | undefined, period = 0;
+const pausedDrags = new Set<() => void>();
 
 function captureLayout() {
     const slots: Slot[] = [];
@@ -352,7 +353,7 @@ function publish(tiles: Tile[], windows: Map<string, Window | undefined>, force 
     for (const t of tiles) {
         const w = windows.get(t.key);
         if (w) positions.get(w)?.verify?.();
-        const outside = !!w || pending.has(t.key) || poppedOut(t);
+        const outside = detached(t, w ?? null);
         if (!outside) {
             ids.add(t.participantId);
             ids.add(t.ownerId);
@@ -429,7 +430,7 @@ function updatePolling() {
     const audio = needsAudioPolling();
     const statusNeeded = unmountedWindows.size || cancelledOpens.size || closedShares.size || (cameraGapUntil > Date.now() && tracked.size) || (moving || activeDisplayList() || desktop() || profile.options.restore) && tracked.size
         || recovery.size || pending.size || managerKey || focusView || delayedWindows.size || audio;
-    const needed = enabled && account && IS_DISCORD_DESKTOP && (statusNeeded || historySaves.size);
+    const needed = enabled && account && IS_DISCORD_DESKTOP && (statusNeeded || historySaves.size || pausedDrags.size);
     const ms = !needed ? 0 : !statusNeeded ? (profile.options.eco ? 2400 : 900)
         : profile.options.eco ? 1500 : moving && tracked.size ? 260 : 750;
     if (ms === period) return;
@@ -439,6 +440,7 @@ function updatePolling() {
         try {
             if (statusNeeded) reconcile();
             for (const save of historySaves) save();
+            for (const check of pausedDrags) check();
         } catch { trace("Window status unavailable"); }
     }, ms) : undefined;
 }
@@ -614,6 +616,14 @@ const model = {
     gripPlacement(w: Window) {
         return nativeWindows.get(w)?.attached ? false : placements.get(w) ?? moves.get(w);
     },
+    watchPausedDrag(check: () => void) {
+        pausedDrags.add(check);
+        resetPulse();
+        return () => {
+            pausedDrags.delete(check);
+            resetPulse();
+        };
+    },
     borderlessCSS, fullscreenCSS: bar + " { display: none !important; }", grip, monitors, detectDisplays, moveToDisplay, changeLevel, mute, saveLevel, mixMode,
     focusMode, endFocus,
     get focused() { return focusView?.key; },
@@ -657,6 +667,7 @@ export function startController() {
 }
 
 export function stopController() {
+    pausedDrags.clear();
     flushOpacity();
     automatic.clear();
     liveCameras.clear();

@@ -588,7 +588,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.2.10" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.2.11" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>
@@ -760,6 +760,12 @@ function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip", 
         const target = grip ? host.ownerDocument : host;
         let timer: number | undefined;
         let deadline = 0, nativeDrag = false;
+        let stopWatching: (() => void) | undefined;
+        const release = () => {
+            nativeDrag = false;
+            stopWatching?.();
+            stopWatching = undefined;
+        };
         const placement = () => model?.gripPlacement?.(view);
         let lastPlacement = placement();
         const hidden = () => {
@@ -794,7 +800,18 @@ function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip", 
                 timer = view.setTimeout(onIdle, Math.min(interval, remaining));
                 return;
             }
-            timer = nativeDrag && now - deadline < 10000 && view.document.hasFocus() && !hidden() ? view.setTimeout(onIdle, 200) : undefined;
+            timer = undefined;
+            if (nativeDrag && view.document.hasFocus() && !hidden()) {
+                if (now - deadline < 10000) timer = view.setTimeout(onIdle, 200);
+                // Windows can keep pointer events until the drag ends. Reuse
+                // the shared window timer once the fast position checks expire.
+                else stopWatching = model?.watchPausedDrag(() => {
+                    if (view.closed || !view.document.hasFocus() || hidden()) return release();
+                    if (view.screenX === x && view.screenY === y) return;
+                    release();
+                    onIdle();
+                });
+            }
             setIdle(true);
         };
         const hide = () => {
@@ -804,7 +821,6 @@ function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip", 
         };
         // Pointer movements only extend the deadline. Keep one timer per active
         // video and avoid rendering or resetting a timer on every mouse event.
-        const release = () => { nativeDrag = false; };
         const reveal = () => {
             if (timer == null && hidden()) return;
             const now = view.performance.now();
@@ -837,6 +853,7 @@ function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip", 
             view.addEventListener("blur", hide);
         }
         return () => {
+            release();
             view.clearTimeout(timer);
             target.removeEventListener("pointermove", reveal, true);
             if (grip) {
