@@ -34,12 +34,18 @@ export function validateManifest(manifest) {
     return files.sort();
 }
 
+export function checkDispatch(tag, commit, expectedTag, expectedCommit) {
+    if ((expectedTag || expectedCommit) && (tag !== expectedTag || commit !== expectedCommit))
+        throw Error("Release dispatch does not match the current stable tag and commit");
+}
+
 function stage(release) {
     const previous = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : null;
     checkRelease(release, previous);
     const tag = release.tag_name;
     git("fetch", "--no-tags", "--depth=1", source, "refs/tags/" + tag);
     const commit = git("rev-parse", "FETCH_HEAD^{commit}");
+    checkDispatch(tag, commit, process.env.EXPECTED_TAG, process.env.EXPECTED_COMMIT);
     if (previous?.tag === tag && previous.commit !== commit)
         throw Error("The existing release tag changed commits");
     const files = validateManifest(git("show", commit + ":plugin-files.txt"));

@@ -1,5 +1,7 @@
 # StreamWindows for Vencord and Equicord
 
+[![Sync and client builds](https://github.com/FrostByte404/StreamWindows-Plugin/actions/workflows/sync.yml/badge.svg?branch=main)](https://github.com/FrostByte404/StreamWindows-Plugin/actions/workflows/sync.yml)
+
 Open Discord screen shares and cameras in separate windows, tile them across displays and save layouts for your next call.
 
 This is the **unofficial user plugin** for Discord desktop on Windows. Both clients use the same repository and [stable StreamWindows releases](https://github.com/FrostByte404/StreamWindows/releases/latest). Choose one installation method. Avoid adding a second copy if StreamWindows is already installed.
@@ -44,8 +46,8 @@ git -C src/userplugins/StreamWindows-Plugin pull --ff-only
 pnpm build
 ```
 
-Restart Discord after updating. The [sync workflow](https://github.com/FrostByte404/StreamWindows-Plugin/actions/workflows/sync.yml) checks the latest stable release hourly. It verifies the source manifest and builds the plugin with both Vencord and Equicord before publishing changes here. [Source revision](.github/release.json) · [Tagged versions](https://github.com/FrostByte404/StreamWindows-Plugin/tags)
+Restart Discord after updating. The [sync workflow](https://github.com/FrostByte404/StreamWindows-Plugin/actions/workflows/sync.yml) checks the latest stable release when requested after publication and on an hourly schedule. GitHub may delay scheduled runs. Manual runs and pull requests also check the optional Vencord installer. Only a run on `main` can publish the verified plugin tree and tag together. It verifies the source manifest and builds the plugin with both Vencord and Equicord before publishing changes here. [Source revision](.github/release.json) · [Tagged versions](https://github.com/FrostByte404/StreamWindows-Plugin/tags)
 
-[Stream Manager guide](https://github.com/FrostByte404/StreamWindows/blob/main/docs/manager.md) · [Report a problem to StreamWindows](https://github.com/FrostByte404/StreamWindows/issues) · [Main project and AI disclosure](https://github.com/FrostByte404/StreamWindows)
+[Stream Manager guide](https://github.com/FrostByte404/StreamWindows/blob/main/docs/manager.md) · [Report a problem to StreamWindows](https://github.com/FrostByte404/StreamWindows/issues/new/choose) · [Main project and AI disclosure](https://github.com/FrostByte404/StreamWindows)
 
 The maintainer used ChatGPT and OpenAI Codex during development. Codex wrote substantial portions of the plugin, tests, documentation and distribution automation. StreamWindows runs without AI.
