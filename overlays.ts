@@ -5,7 +5,7 @@ import { createRoot, React } from "@webpack/common";
 import { type Model } from "./controller";
 import { type Tile } from "./layout";
 import { profile } from "./profiles";
-import { invalidate, later, timers } from "./runtime";
+import { cancelLater, invalidate, later } from "./runtime";
 import { StreamSurface } from "./ui";
 import { sameValues } from "./windowState";
 
@@ -38,8 +38,9 @@ export function clearLayers() {
 export function syncLayers(m: Model, hosts: HTMLElement[], windows: Iterable<Popout>, refresh: () => void) {
     if (!m.active) return clearLayers();
     const keep = new Set<HTMLElement>();
-    const config = m.config;
-    const button = config.button ? (config.shortcuts ? m.profile.keys.manager : "visible") : "";
+    const { shortcuts, borderless, compactBar } = m.config;
+    const { button: showButton, floating, audio } = m.options;
+    const button = showButton ? (shortcuts ? m.profile.keys.manager : "visible") : "";
     function render(host: HTMLElement, popout?: Popout) {
         if (host.isConnected === false) return;
         keep.add(host);
@@ -76,17 +77,17 @@ export function syncLayers(m: Model, hosts: HTMLElement[], windows: Iterable<Pop
         }
         const signature: unknown[] = [button];
         if (popout) {
-            signature.push(config.borderless, config.compactBar, config.floating, m.fullScreen(popout.w), m.expanded(popout.w));
-            if (config.floating) {
-                signature.push(m.isPinned(popout.tile, popout.w), m.profile.opacity, config.audio);
-                if (config.audio && !popout.tile.camera) signature.push(m.level(popout.tile), m.mixing);
+            signature.push(borderless, compactBar, floating, m.fullScreen(popout.w), m.expanded(popout.w));
+            if (floating) {
+                signature.push(m.isPinned(popout.tile, popout.w), m.profile.opacity, audio);
+                if (audio && !popout.tile.camera) signature.push(m.level(popout.tile), m.mixing);
             }
         }
         if (sameValues(layer.signature, signature)) return;
         layer.signature = signature;
         layer.expected = button ? [".vc-sw-launch"] : [];
-        if (popout && config.floating) layer.expected.push(".vc-sw-controls");
-        if (popout && config.borderless) layer.expected.push("#vc-stream-windows-grip");
+        if (popout && floating) layer.expected.push(".vc-sw-controls");
+        if (popout && borderless) layer.expected.push("#vc-stream-windows-grip");
         layer.root.render(React.createElement(StreamSurface, { model: m, host, popout }));
     }
     if (button) for (const host of hosts) {
@@ -95,7 +96,7 @@ export function syncLayers(m: Model, hosts: HTMLElement[], windows: Iterable<Pop
     for (const entry of windows) {
         try {
             const { w, doc } = entry;
-            if (m.liveDocument(w) !== doc || !(button || config.floating || config.borderless || m.expanded(w) || m.fullScreen(w))) continue;
+            if (m.liveDocument(w) !== doc || !(button || floating || borderless || m.expanded(w) || m.fullScreen(w))) continue;
             const mount = doc.getElementById("app-mount");
             if (mount) render(mount, entry);
         } catch { /* One closing popout must not interrupt the other roots. */ }
@@ -182,11 +183,8 @@ export function stopInline() {
         inlineObserver = undefined;
         document.removeEventListener("fullscreenchange", queueInline);
     }
-    if (inlineTimer != null) {
-        window.clearTimeout(inlineTimer);
-        timers.delete(inlineTimer);
-        inlineTimer = undefined;
-    }
+    cancelLater(inlineTimer);
+    inlineTimer = undefined;
     inlineIds.clear();
     inlineHosts = [];
 }

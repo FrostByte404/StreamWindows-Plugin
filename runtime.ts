@@ -2,7 +2,7 @@
 
 import { showNotification } from "@api/Notifications";
 
-export const timers = new Set<number>();
+const timers = new Set<number>();
 export let enabled = false;
 
 let refreshTimer: number | undefined;
@@ -26,6 +26,9 @@ export function later(fn: () => void, delay: number) {
     }, delay);
     timers.add(id);
     return id;
+}
+export function cancelLater(id?: number) {
+    if (id != null && timers.delete(id)) window.clearTimeout(id);
 }
 
 // Report only fixed API names. Exception text can include account and channel data.

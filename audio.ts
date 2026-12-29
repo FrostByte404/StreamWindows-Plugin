@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { findByProps } from "@webpack";
-import { ApplicationStreamingStore, FluxDispatcher, MediaEngineStore } from "@webpack/common";
+import { FluxDispatcher, MediaEngineStore } from "@webpack/common";
 
 import { trace } from "./diagnostics";
 import { type Tile } from "./layout";
 import { account, currentAccount, persist, profile } from "./profiles";
-import { enabled, feedback, invalidate, later, managerKey, notify, safely, scheduleSync, timers } from "./runtime";
+import { cancelLater, enabled, feedback, invalidate, later, managerKey, notify, safely, scheduleSync } from "./runtime";
 import { watched } from "./video";
 import { tracked } from "./windowState";
 
@@ -37,27 +37,12 @@ type SliderWrite = { stale: Set<number>; level: number; until: number; };
 
 type TemporaryMute = { raw: number; amplitude?: number; acknowledged: boolean; };
 
-type AudioState = {
-    mediaStore?: { getLocalVolume?(owner: string, context: "stream"): number; };
-    audioActions?: AudioActions;
-    audioUnits: WeakMap<Connection, number>;
-    unitOverrides: WeakMap<Connection, VolumeUnits>;
-    silent: WeakMap<Connection, TemporaryMute>;
-    sliderWrites: WeakMap<Connection, SliderWrite>;
-};
+let audioUnits = new WeakMap<Connection, number>();
+let unitOverrides = new WeakMap<Connection, VolumeUnits>();
+let sliderWrites = new WeakMap<Connection, SliderWrite>();
+let silent = new WeakMap<Connection, TemporaryMute>();
 
-function indexConnections(connections: Connection[]) {
-    const index = new Map<string, Connection | null>();
-    for (const connection of connections) {
-        if (connection?.context !== "stream" || connection.destroyed || !connection.streamUserId) continue;
-        const owner = connection.streamUserId;
-        index.set(owner, index.has(owner) ? null : connection);
-    }
-    return index;
-}
-
-function volumeScale(c: Connection, owner: string, raw: number, state: AudioState) {
-    const { unitOverrides, audioUnits, mediaStore } = state;
+function volumeScale(c: Connection, owner: string, raw: number, store: typeof mediaStore) {
     const override = unitOverrides.get(c);
     if (override === "percent") return 1;
     if (raw > 2) {
@@ -70,20 +55,19 @@ function volumeScale(c: Connection, owner: string, raw: number, state: AudioStat
         // Only use the stream-scoped percentage as corroboration. The store
         // can lag behind direct connection writes. Never probe by writing.
         try {
-            const percent = mediaStore?.getLocalVolume?.(owner, "stream");
+            const percent = store?.getLocalVolume?.(owner, "stream");
             if (percent === raw) audioUnits.set(c, 1);
             else if (percent === Math.round(raw * 100)) audioUnits.set(c, 100);
         } catch { /* Optional on older clients. */ }
     }
     return audioUnits.get(c) ?? 100;
 }
-function createTarget(t: Tile, connections: Connection[] | Map<string, Connection | null>, state: AudioState): AudioTarget | undefined {
-    const c = (Array.isArray(connections) ? indexConnections(connections) : connections).get(t.ownerId);
+function createTarget(t: Tile, c: Connection | null | undefined): AudioTarget | undefined {
     if (!c || t.camera) return;
     const live = () => !c.destroyed && c.context === "stream" && c.streamUserId === t.ownerId
         && (c.connectionState == null || c.connectionState === "CONNECTED");
     if (!live() || typeof c.getLocalVolume !== "function" || typeof c.setLocalVolume !== "function") return;
-    const { mediaStore: store, audioActions: actions, unitOverrides, silent, sliderWrites, audioUnits } = state;
+    const store = mediaStore, actions = audioActions;
     const native = !!actions && typeof store?.getLocalVolume === "function" && (unitOverrides.get(c) ?? "auto") === "auto";
     const amplitude = () => store!.getLocalVolume!(t.ownerId, "stream");
     const read = () => {
@@ -101,7 +85,7 @@ function createTarget(t: Tile, connections: Connection[] | Map<string, Connectio
             }
             silent.delete(c);
         }
-        let level = value != null ? fromAmplitude(value) : raw * volumeScale(c, t.ownerId, raw, state);
+        let level = value != null ? fromAmplitude(value) : raw * volumeScale(c, t.ownerId, raw, store);
         level = Math.round(level * 100) / 100;
         const pending = sliderWrites.get(c);
         if (pending) {
@@ -140,7 +124,7 @@ function createTarget(t: Tile, connections: Connection[] | Map<string, Connectio
                 } else {
                     const raw = c.getLocalVolume!(t.ownerId);
                     if (!Number.isFinite(raw) || raw < 0 || raw > 200) return false;
-                    const scale = volumeScale(c, t.ownerId, raw, state);
+                    const scale = volumeScale(c, t.ownerId, raw, store);
                     c.setLocalVolume!(t.ownerId, percent / scale);
                     audioUnits.set(c, scale);
                 }
@@ -153,14 +137,6 @@ function createTarget(t: Tile, connections: Connection[] | Map<string, Connectio
 
 let audioActions: AudioActions | undefined;
 let nextActionLookup = 0;
-let silent = new WeakMap<Connection, TemporaryMute>();
-
-let audioUnits = new WeakMap<Connection, number>();
-let unitOverrides = new WeakMap<Connection, VolumeUnits>();
-let sliderWrites = new WeakMap<Connection, SliderWrite>();
-function scopedAudio(t: Tile, connections: Connection[] | Map<string, Connection | null>) {
-    return createTarget(t, connections, { mediaStore, audioActions, audioUnits, unitOverrides, silent, sliderWrites });
-}
 
 type Channel = AudioTarget & { level: number; };
 type Mix = Map<string, Channel>;
@@ -181,11 +157,16 @@ let nextLookup = 0;
 
 function connectionIndex() {
     const engine = mediaStore?.getMediaEngine();
-    const connections: Connection[] = [];
-    if (typeof engine?.eachConnection === "function") engine.eachConnection((c: Connection) => { connections.push(c); }, "stream");
-    else if (engine?.connections instanceof Map) connections.push(...engine.connections.values());
-    else if (engine?.connections) connections.push(...Object.values(engine.connections) as Connection[]);
-    return indexConnections(connections);
+    const index = new Map<string, Connection | null>();
+    const add = (c: Connection) => {
+        if (c?.context !== "stream" || c.destroyed || !c.streamUserId) return;
+        // Keep duplicates ambiguous even if a third connection has the same owner.
+        index.set(c.streamUserId, index.has(c.streamUserId) ? null : c);
+    };
+    if (typeof engine?.eachConnection === "function") engine.eachConnection(add, "stream");
+    else if (engine?.connections instanceof Map) engine.connections.forEach(add);
+    else if (engine?.connections) (Object.values(engine.connections) as Connection[]).forEach(add);
+    return index;
 }
 
 // One engine enumeration per refresh or teardown, including deferred
@@ -225,11 +206,10 @@ function readMix(tiles: Tile[], connections = connectionIndex): Mix {
         }
         const indexed = connections();
         for (const tile of tiles) {
-            if (tile.camera) continue;
+            // watched() already validated each share in this synchronous pass.
+            if (tile.camera || tile.reconnecting) continue;
             try {
-                const state = ApplicationStreamingStore.getActiveStreamForStreamKey(tile.participantId);
-                if (!state || !("state" in state) || state.state === "RECONNECTING") continue;
-                const target = scopedAudio(tile, indexed);
+                const target = createTarget(tile, indexed.get(tile.ownerId));
                 if (!target) continue;
                 const level = target.read();
                 if (Number.isFinite(level) && level >= 0 && level <= 200) result.set(tile.key, { ...target, level });
@@ -290,10 +270,7 @@ export function mixMode(solo?: Tile) {
 type Drag = { tile: Tile; connection?: Connection; level?: number; timer?: number; };
 let drag: Drag | undefined;
 export function endDrag() {
-    if (drag?.timer != null) {
-        window.clearTimeout(drag.timer);
-        timers.delete(drag.timer);
-    }
+    cancelLater(drag?.timer);
     drag = undefined;
 }
 export function beginDrag(t: Tile) {

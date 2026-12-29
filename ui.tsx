@@ -40,7 +40,7 @@ function Toggle({ model, option, label, hint, requires }: Props & {
         <label className={"vc-sw-row vc-sw-switch" + (requires ? " vc-sw-child" : "")}>
             <div><strong>{label}</strong><small>{disabled ? "Enable Borderless fullscreen to use this setting." : hint}</small></div>
             <input aria-label={label} type="checkbox" role="switch" disabled={disabled}
-                checked={model.config[option]}
+                checked={model.setting(option)}
                 onChange={e => model.changeSetting(option, e.currentTarget.checked)} />
         </label>
     );
@@ -116,12 +116,11 @@ function WindowButtons({ model: m, tile, w, floating }: StreamProps & { w: Windo
     </>;
 }
 
-type CardProps = StreamProps & { w?: Window; screens: Area[]; display?: Area; single: boolean; canFocus: boolean; };
+type CardProps = StreamProps & { w?: Window; screens: Area[]; display?: Area; single: boolean; canFocus: boolean; outside: boolean; };
 
-function StreamCard({ tile, model: m, w, screens, display, single, canFocus, area }: CardProps & { area?: Area; }) {
-    const name = m.titleFor(m.slotOwner(tile));
+function StreamCard({ tile, model: m, w, screens, display, single, canFocus, outside, area, name }: CardProps & { area?: Area; name: string; }) {
     const focused = m.focused === tile.key;
-    const position = !w ? (m.detached(tile) ? "Opening…" : "In call")
+    const position = !w ? (outside ? "Opening…" : "In call")
         : m.fullScreen(w) ? "Fullscreen" : m.minimized(w) ? "Minimized" : area?.width + " × " + area?.height;
     const title = tile.camera ? name.replace(/ · Camera$/, "") : name;
     return (
@@ -161,7 +160,7 @@ function StreamCard({ tile, model: m, w, screens, display, single, canFocus, are
                         </div>
                     </details>
                 </> : m.opening(tile) ? <button onClick={() => m.act(() => m.run("return", tile))}>Cancel</button>
-                    : <button className={single ? "vc-sw-primary" : undefined} disabled={m.detached(tile)}
+                    : <button className={single ? "vc-sw-primary" : undefined} disabled={outside}
                         onClick={() => m.act(() => m.run("open", tile))}>Pop out</button>}
             </div>
             <Volume model={m} tile={tile} />
@@ -173,22 +172,20 @@ function StreamCard({ tile, model: m, w, screens, display, single, canFocus, are
 // stream's slider does not redraw every other card.
 function Card(props: CardProps) {
     const { tile: t, w, model: m, screens, single } = props;
-    const owner = m.slotOwner(t);
+    const owner = m.slotOwner(t), name = m.titleFor(owner);
     const area = w && m.bounds(w);
-    return React.useMemo(() => <StreamCard {...props} area={area} />, [
-        t.key, owner, m.titleFor(owner), w, area?.width, area?.height, props.display, screens, single,
+    return React.useMemo(() => <StreamCard {...props} area={area} name={name} />, [
+        t.key, owner, name, w, area?.width, area?.height, props.display, screens, single,
         w && m.fullScreen(w), w && m.expanded(w), w && m.minimized(w), w && m.movable(w), w && m.isPinned(t, w), props.canFocus,
-        !w && m.detached(t), !w && m.opening(t), m.focused === t.key, m.profile.friends.some(s => s.owner === owner),
+        props.outside, !w && m.opening(t), m.focused === t.key, m.profile.friends.some(s => s.owner === owner),
         m.options.audio, m.level(t), m.solo === t.key, m.mixing, m.channelCount
     ]);
 }
 
 function Streams({ model: m, design }: Props & { design(): void; }) {
     const tiles = m.visibleTiles;
-    const windows = tiles.map(m.getWindow);
-    const screens = m.monitors(windows);
-    const count = windows.filter(Boolean).length;
-    if (!tiles.length && !m.canReturn) return <div className="vc-sw-card vc-sw-empty">
+    const { windows, count, outside, canOpen, canReturn, canTile, focusable } = m.windowActions(tiles);
+    if (!tiles.length && !canReturn) return <div className="vc-sw-card vc-sw-empty">
         <strong>Ready for video</strong>
         <p>Join a call with a live camera or watch a screen share to open it here. You can plan your windows before the call.</p>
         <div className="vc-sw-actions">
@@ -197,9 +194,7 @@ function Streams({ model: m, design }: Props & { design(): void; }) {
         </div>
         {m.config.shortcuts && <small>Open Stream Manager with <kbd>{m.keyLabel(m.profile.keys.manager)}</kbd></small>}
     </div>;
-    const displays = windows.map(w => w && m.displayFor(m.windowArea(w), screens));
-    const { canTile, focusable } = m.layoutAvailability(windows);
-    const canOpen = tiles.some((t, i) => !windows[i] && !m.detached(t));
+    const screens = m.monitors(windows);
     return (
         <>
             <p className="vc-sw-count">{tiles.length} {tiles.length === 1 ? "video" : "videos"} · {count} popped out · {screens.length} {screens.length === 1 ? "display" : "displays"}</p>
@@ -209,7 +204,7 @@ function Streams({ model: m, design }: Props & { design(): void; }) {
             {m.mixing && <button onClick={() => m.act(m.restoreMix)}>Restore mix</button>}
             <div className="vc-sw-actions">
                 {(["open", "grid", "home", "return"] as const).map(id => {
-                    const available = id === "return" ? m.canReturn : id === "open" ? tiles.length > 1 && canOpen
+                    const available = id === "return" ? canReturn : id === "open" ? tiles.length > 1 && canOpen
                         : count >= (id === "grid" ? 2 : 1);
                     if (!available) return null;
                     const primary = id === "open" || (id === "grid" && !canOpen && canTile);
@@ -221,7 +216,8 @@ function Streams({ model: m, design }: Props & { design(): void; }) {
                 <button onClick={() => void m.detectDisplays()}>Find displays</button>
             </div>
             {tiles.map((t, i) => <Card key={t.key} model={m} tile={t} w={windows[i]} screens={screens}
-                display={displays[i]} single={tiles.length === 1} canFocus={!!windows[i] && focusable.has(windows[i])} />)}
+                outside={outside.has(t)} display={windows[i] && m.displayFor(m.windowArea(windows[i]), screens)}
+                single={tiles.length === 1} canFocus={!!windows[i] && focusable.has(windows[i])} />)}
         </>
     );
 }
@@ -230,7 +226,7 @@ type Draft = { slots: Slot[]; name: string; editing?: Preset; selected?: number;
 type Design = { draft: Draft | null; edit(draft: Draft | null): void; };
 const noSlotRoom = "No room on this display. Resize or remove a slot first.";
 
-function Editor({ model: m, draft, edit }: Props & { draft: Draft; edit: Design["edit"]; }) {
+function Editor({ model: m, draft, edit, screens }: Props & { screens: Area[]; draft: Draft; edit: Design["edit"]; }) {
     const { slots, name, selected = 0 } = draft;
     const close = () => edit(null);
     const select = (index: number) => {
@@ -239,7 +235,6 @@ function Editor({ model: m, draft, edit }: Props & { draft: Draft; edit: Design[
     };
     const setSlots = (slots: Slot[], index = selected) => edit({ ...draft, slots, selected: index, dirty: true });
     const tiles = m.visibleTiles;
-    const screens = m.monitors(m.visibleTiles.map(m.getWindow));
     const active = slots[selected];
     const controls = React.useRef<HTMLDivElement>(null);
     // Chromium can return a Promise here. React expects a cleanup function or nothing.
@@ -269,7 +264,7 @@ function Editor({ model: m, draft, edit }: Props & { draft: Draft; edit: Design[
         setSlots([...keep, ...next], next.length ? keep.length : 0);
     }
     function save() {
-        const error = m.savePreset(name, false, slots, draft.editing);
+        const error = m.savePreset(name, slots, draft.editing);
         if (error) return m.notify(error);
         m.notify("Layout saved.");
         close();
@@ -408,7 +403,7 @@ function LayoutRow({ model: m, preset, edit, share }: Props & { preset: Preset; 
                 setConfirm(capture);
                 return;
             }
-            m.notify(m.savePreset(preset.name, true, capture.slots, preset) || "Layout updated.");
+            m.notify(m.savePreset(preset.name, capture.slots, preset) || "Layout updated.");
         }
         setConfirm(null);
     }
@@ -445,7 +440,7 @@ function Layouts({ model: m, draft, edit }: Props & Design) {
     }
     const [transfer, setTransfer] = useState<string | null>(null);
     const [code, setCode] = useState("");
-    if (draft) return <Editor model={m} draft={draft} edit={edit} />;
+    if (draft) return <Editor model={m} draft={draft} edit={edit} screens={screens} />;
     if (transfer !== null) return <>
         <h3>{transfer ? "Export layout" : "Import layout"}</h3>
         <p>{transfer ? "Copy this text to share sizes, positions and pins. Streamer IDs and the layout name are omitted."
@@ -588,7 +583,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.2.11" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.2.12" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>
@@ -626,8 +621,8 @@ function PageContent({ page, model: m, draft, edit, design }: Props & Design & {
             <Toggle model={m} option="compactBar" label="Compact bar" requires="borderless" hint="The drag handle hides after 1.5 seconds without movement." />
             {toggle("floating", "Floating controls", "Hover near the bottom center of a popped-out stream to see its controls.")}
             <label className="vc-sw-row vc-sw-child">
-                <div><strong>Control opacity</strong><small>{m.config.floating ? m.profile.opacity + "%" : "Enable Floating controls to adjust opacity."}</small></div>
-                <input aria-label="Control opacity" type="range" min={40} max={100} value={m.profile.opacity} disabled={!m.config.floating}
+                <div><strong>Control opacity</strong><small>{m.options.floating ? m.profile.opacity + "%" : "Enable Floating controls to adjust opacity."}</small></div>
+                <input aria-label="Control opacity" type="range" min={40} max={100} value={m.profile.opacity} disabled={!m.options.floating}
                     onChange={e => m.opacity(e.currentTarget.valueAsNumber)} onPointerUp={m.flushOpacity} onBlur={m.flushOpacity} />
             </label>
         </>;

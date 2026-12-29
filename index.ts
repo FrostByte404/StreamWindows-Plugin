@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// StreamWindows 1.2.11 for Vencord and Equicord. Userplugin for the Electron Discord desktop client.
+// StreamWindows 1.2.12 for Vencord and Equicord. Userplugin for the Electron Discord desktop client.
 
 import definePlugin from "@utils/types";
 import { ApplicationStreamingStore, ChannelRTCStore, PopoutWindowStore, React, SelectedChannelStore, UserStore } from "@webpack/common";
@@ -8,7 +8,7 @@ import { onChange, onKey, openManager, patch, queueAutoOpen, resume, startContro
 import { onPinRequest } from "./displays";
 import { settings } from "./profiles";
 import { enabled } from "./runtime";
-import { onPopoutRequest, onWindowChange } from "./windows";
+import { onPopoutRequest, onStreamWatch, onWindowChange } from "./windows";
 
 export default definePlugin({
     name: "StreamWindows",
@@ -29,7 +29,9 @@ export default definePlugin({
             if (enabled) onPopoutRequest(channelId, participantId);
         },
         STREAM_WATCH({ streamKey }: { streamKey: string; }) {
-            if (enabled && settings.store.autoOpen && streamKey) queueAutoOpen(streamKey);
+            if (!enabled || !streamKey) return;
+            onStreamWatch(streamKey);
+            if (settings.store.autoOpen) queueAutoOpen(streamKey);
         }
     },
     start() {

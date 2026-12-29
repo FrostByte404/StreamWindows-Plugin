@@ -55,6 +55,10 @@ export function bounds(w: Window): Area {
 export function windowArea(w: Window): Area {
     return measurement(w, rendererBounds(w))?.screen ?? workArea(w.screen);
 }
+export function windowPlacement(w: Window) {
+    const raw = rendererBounds(w), state = measurement(w, raw);
+    return { area: state?.area ?? raw, screen: state?.screen ?? workArea(w.screen) };
+}
 
 export function sameValues(before: readonly unknown[], after: readonly unknown[]) {
     return before.length === after.length && before.every((value, i) => value === after[i]);
@@ -85,7 +89,8 @@ export type DesktopWindow = {
 };
 type Desktop = {
     snapshot(keys: string[], cameras?: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
-    move(key: string, id: number, display: number): Promise<boolean>;
+    // A rollback or manual gesture returns null. Only an ordinary miss can use moveTo.
+    move(key: string, id: number, display: number): Promise<boolean | null>;
     split?(key: string, id: number, display: number, cell: Split, resizeFrame?: boolean): Promise<boolean>;
     pin?(key: string, id: number, value: boolean): Promise<boolean>;
     fullscreen(key: string, id: number, full: boolean): Promise<boolean | { full: boolean; changed: boolean; }>;
@@ -101,7 +106,16 @@ export function titleVisible(area: Area, screens: Area[]) {
         && area.top >= s.top && area.top < s.top + s.height - 24);
 }
 
-export const pending = new Map<string, Tile>();
+// A late arrival and a replacement can share a key. Grids and opening
+// polls keep the original request so they never act on its replacement.
+export type Opening = {
+    tile: Tile;
+    hasPlan: boolean;
+    cancelled?: boolean;
+    deadline?: number;
+    arrival?: { w: Window; doc: Document; };
+};
+export const pending = new Map<string, Opening>();
 
 export const tracked = new Map<string, { tile: Tile; w: Window; doc: Document; syncFullscreen: () => void; dispose: (refresh?: boolean) => void; }>();
 
@@ -172,7 +186,7 @@ export function requestPin(t: Tile, value: boolean) {
 
 // Completion belongs to this particular Apply, never to a persisted slot.
 export type LayoutRequest = { current(): boolean; recheck(): void; complete(placed: boolean): void; };
-export const planned = new Map<string, { slot: Slot; request?: LayoutRequest; waiting?: Window; }>();
+export const planned = new Map<string, { slot: Slot; request?: LayoutRequest; waiting?: Window; mounted?: Document; }>();
 export const initialized = new WeakSet<Window>();
 
 export function clearReturning() { returning = new WeakSet(); }

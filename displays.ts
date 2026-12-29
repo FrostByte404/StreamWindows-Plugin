@@ -5,7 +5,7 @@ import { type Area, constrain, correctedSize, displayFor, focusAreas, type GridC
 import { generation, profile, settings } from "./profiles";
 import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
 import { watched } from "./video";
-import { bar, bounds, desktop, getWindow, type LayoutRequest, liveDocument, nativeWindows, pinned, rendererBounds, requestPin, returning, storePin, titleVisible, tracked, windowArea, workArea } from "./windowState";
+import { bar, bounds, desktop, getWindow, type LayoutRequest, liveDocument, nativeWindows, pinned, rendererBounds, requestPin, returning, storePin, titleVisible, tracked, windowArea, windowPlacement, workArea } from "./windowState";
 
 const displayIds = new WeakMap<Area, number>();
 const displayScales = new WeakMap<Area, number>();
@@ -81,7 +81,7 @@ async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial:
             if (!after?.full || before?.id !== after.id) nativeOwned.delete(w);
             if (after?.full && expanded.has(w)) restoreWindow(w, false);
         }
-        if (changed) { updateDisplays(); invalidate(); }
+        if (changed) updateDisplays(true);
         resetPulse();
         return true;
     } catch {
@@ -197,9 +197,8 @@ export async function detectDisplays() {
         if (!enabled || session !== generation) return;
         if (details?.screens.length) {
             displays = details;
-            updateDisplays();
+            updateDisplays(true);
             resetPulse();
-            invalidate();
             return reportDisplays(false);
         }
     } catch { /* A permission denial is normal in some Electron builds. */ }
@@ -234,7 +233,7 @@ function beginPlacement(w: Window, a: Area) {
     pendingSizes.delete(w);
     return true;
 }
-export function place(w: Window, a: Area) {
+export function place(w: Window, a: Area, destination?: Area) {
     if (!beginPlacement(w, a)) return false;
     const before = bounds(w);
     // moveTo can forward Chromium's outer size, including invisible margins,
@@ -243,6 +242,9 @@ export function place(w: Window, a: Area) {
         w.resizeTo(a.width, a.height);
         const after = bounds(w);
         if (after.width === before.width && after.height === before.height) pendingSizes.set(w, before);
+        // A minimum size can prevent the clamp. Leave the window on its
+        // original display until the Move check sees a size that fits.
+        if (destination && (after.width > destination.width + 2 || after.height > destination.height + 2)) return true;
     }
     w.moveTo(a.left, a.top);
     positions.set(w, { last: bounds(w), settleUntil: Date.now() + 600 });
@@ -502,6 +504,7 @@ export function moveToDisplay(w: Window, screen: Area, interactive = false) {
     pendingSizes.delete(w);
     const id = displayIds.get(screen);
     if (id != null && movable(w)) {
+        const before = bounds(w);
         void desktopMove(w, id, current).then(moved => {
             if (!current()) return;
             if (moved) {
@@ -513,6 +516,9 @@ export function moveToDisplay(w: Window, screen: Area, interactive = false) {
                 return feedback("Moved stream to the selected display.");
             }
             if (!desktopAreas?.includes(screen)) return feedback("Displays changed. Choose the destination again.");
+            // Only retry a missed move. Recentering a changed window can
+            // overwrite a drag or accept an inflated size as the new target.
+            if (moved === null || !sameArea(bounds(w), before)) return failed();
             center();
         });
         return;
@@ -520,6 +526,10 @@ export function moveToDisplay(w: Window, screen: Area, interactive = false) {
     try { w.focus?.(); } catch { /* The OS may decline focus. */ }
     if (movable(w)) center();
     else later(center, 200);
+
+    function failed() {
+        feedback("Could not move this popout. Use Find displays to check access or drag it to the display.");
+    }
 
     function center() {
         if (interactive && !current()) return;
@@ -531,31 +541,31 @@ export function moveToDisplay(w: Window, screen: Area, interactive = false) {
         const target = constrain({ ...before, left: screen.left + Math.round((screen.width - before.width) / 2),
             top: screen.top + Math.round((screen.height - before.height) / 2) }, screen);
         if (!interactive) { place(w, target); return; }
-        try { if (!place(w, target)) return feedback("Choose a valid display."); }
+        try { if (!place(w, target, screen)) return feedback("Choose a valid display."); }
         catch { /* Verify the result and try a relative move below. */ }
         function check(retry: boolean) {
             if (!enabled || generation !== session || placements.get(w) !== target || liveDocument(w) !== doc || !movable(w)) return;
             const a = bounds(w);
-            const onScreen = (area: Area) => area.left + area.width / 2 >= screen.left
-                && area.left + area.width / 2 < screen.left + screen.width
-                && area.top + area.height / 2 >= screen.top && area.top + area.height / 2 < screen.top + screen.height;
-            if (onScreen(a) && (!onScreen(before) || (Math.abs(a.left - target.left) <= 24 && Math.abs(a.top - target.top) <= 48)))
+            const resized = Math.abs(a.width - target.width) <= 2 && Math.abs(a.height - target.height) <= 2;
+            if (resized && a.left >= screen.left - 1 && a.top >= screen.top - 1 &&
+                a.left + a.width <= screen.left + screen.width + 2 && a.top + a.height <= screen.top + screen.height + 2 &&
+                Math.abs(a.left - target.left) <= 24 && Math.abs(a.top - target.top) <= 48)
                 return feedback("Moved stream to the selected display.");
-            if (retry && typeof w.moveBy === "function") {
+            // resizeTo can succeed even when moveTo is ignored.
+            if (retry && resized && a.left === before.left && a.top === before.top && typeof w.moveBy === "function") {
                 try { w.moveBy(target.left - a.left, target.top - a.top); } catch { /* Check once more. */ }
                 later(() => check(false), 450);
                 return;
             }
-            feedback("Could not move this popout. Use Find displays to check access or drag it to the display.");
+            failed();
         }
         later(() => check(true), 450);
     }
 }
 export function snapshot(t: Tile, w = getWindow(t)): Slot | undefined {
     if (!w || !movable(w)) return;
-    const area = bounds(w);
-    if (!valid(area)) return;
-    return { owner: slotOwner(t), area, pin: isPinned(t, w), screen: windowArea(w) };
+    const { area, screen } = windowPlacement(w);
+    if (valid(area)) return { owner: slotOwner(t), area, pin: isPinned(t, w), screen };
 }
 export function putSlot(t: Tile, slot: Slot, position = true, request?: LayoutRequest) {
     const w = getWindow(t);
@@ -591,30 +601,38 @@ function positionOnDisplay(w: Window, original: Placement, screens: Area[], requ
 
 // Sample live ScreenDetails with the status timer so changes to the taskbar,
 // scaling or connected displays are handled while the manager is closed.
-export function updateDisplays() {
+export function updateDisplays(refresh = false) {
     if (!activeDisplayList()) return;
     const screens = monitors();
-    if (!screens.length) return;
-    const next = screens;
-    const changed = topology !== next;
-    topology = next;
+    if (!screens.length) {
+        if (refresh) invalidate();
+        return;
+    }
+    const changed = topology !== screens;
+    topology = screens;
     for (const { w } of tracked.values()) {
         if (!movable(w)) continue;
         const last = recent.get(w), missing = displaced.get(w);
-        const area = bounds(w), screen = windowArea(w);
+        let current = windowPlacement(w);
+        const { area, screen } = current;
         if (!valid(area) || !valid(screen)) continue;
-        const changedWhileOpen = last && last.topology !== next;
+        const changedWhileOpen = last && last.topology !== screens;
+        let restore: Placement | undefined;
         if (missing) {
-            if (changedWhileOpen || displayFor(missing.original.screen, screens)) positionOnDisplay(w, missing.original, screens);
+            if (changedWhileOpen || displayFor(missing.original.screen, screens)) restore = missing.original;
             else if (!sameArea(area, missing.fallback)) displaced.delete(w);
         } else if (changedWhileOpen || !displayFor(screen, screens)) {
-            const previous = last ?? { screen, area };
+            const previous = last ?? current;
             const target = displayFor(previous.screen, screens);
-            if (!target || !sameArea(target, previous.screen)) positionOnDisplay(w, previous, screens);
+            if (!target || !sameArea(target, previous.screen)) restore = previous;
         }
-        recent.set(w, { screen: windowArea(w), area: bounds(w), topology: next });
+        if (restore) {
+            positionOnDisplay(w, restore, screens);
+            current = windowPlacement(w);
+        }
+        recent.set(w, { ...current, topology: screens });
     }
-    if (changed) invalidate();
+    if (changed || refresh) invalidate();
 }
 
 // Focus mode is a temporary arrangement of the existing windows on one

@@ -6,7 +6,7 @@ import { OptionType } from "@utils/types";
 import { UserStore } from "@webpack/common";
 
 import { type Slot, valid } from "./layout";
-import { enabled, fault, feedback, invalidate, later, rebindWindows, resetPulse, timers } from "./runtime";
+import { cancelLater, enabled, fault, feedback, invalidate, later, rebindWindows, resetPulse } from "./runtime";
 
 export function keyLabel(value: string) {
     return value.replace("Meta+", "Win+");
@@ -78,43 +78,16 @@ function readProfile(data: Partial<Profile>): Profile {
     return clean;
 }
 
+function hostOption(key: keyof Behavior, description: string) {
+    return { type: OptionType.BOOLEAN, description, default: behaviorDefaults[key], onChange: hostChanged } as const;
+}
 export const settings = definePluginSettings({
-    borderless: {
-        type: OptionType.BOOLEAN,
-        description: "Keep the title bar visible until fullscreen. Double-click the video or use the fullscreen shortcut.",
-        default: false,
-        onChange: hostChanged
-    },
-    compactBar: {
-        type: OptionType.BOOLEAN,
-        description: "With Borderless enabled, replace the title bar with a top-center drag handle. It hides after 1.5 seconds without pointer movement.",
-        default: false,
-        onChange: hostChanged
-    },
-    remember: {
-        type: OptionType.BOOLEAN,
-        description: "Remember the last window size and position for each stream in this call across sessions.",
-        default: false,
-        onChange: hostChanged
-    },
-    shortcuts: {
-        type: OptionType.BOOLEAN,
-        description: "Use your configured shortcuts. The manager opens by default with Ctrl+Alt+M.",
-        default: true,
-        onChange: hostChanged
-    },
-    autoOpen: {
-        type: OptionType.BOOLEAN,
-        description: "Open a window when you start watching a new stream. Leave this off to open streams manually.",
-        default: false,
-        onChange: hostChanged
-    },
-    autoTile: {
-        type: OptionType.BOOLEAN,
-        description: "Tile windows on each monitor when popouts open or close. This overrides saved positions.",
-        default: false,
-        onChange: hostChanged
-    }
+    borderless: hostOption("borderless", "Keep the title bar visible until fullscreen. Double-click the video or use the fullscreen shortcut."),
+    compactBar: hostOption("compactBar", "With Borderless enabled, replace the title bar with a top-center drag handle. It hides after 1.5 seconds without pointer movement."),
+    remember: hostOption("remember", "Remember the last window size and position for each stream in this call across sessions."),
+    shortcuts: hostOption("shortcuts", "Use your configured shortcuts. The manager opens by default with Ctrl+Alt+M."),
+    autoOpen: hostOption("autoOpen", "Open a window when you start watching a new stream. Leave this off to open streams manually."),
+    autoTile: hostOption("autoTile", "Tile windows on each monitor when popouts open or close. This overrides saved positions.")
 });
 
 let syncingOptions = false, migrated = false;
@@ -180,8 +153,7 @@ export function loadProfile() {
 let opacityTimer: number | undefined;
 export function flushOpacity() {
     if (opacityTimer == null) return;
-    window.clearTimeout(opacityTimer);
-    timers.delete(opacityTimer);
+    cancelLater(opacityTimer);
     opacityTimer = undefined;
     saveProfile();
 }
@@ -212,9 +184,6 @@ export function closeProfile() {
 export function setOpacity(value: number) {
     profile.opacity = value;
     invalidate();
-    if (opacityTimer != null) {
-        window.clearTimeout(opacityTimer);
-        timers.delete(opacityTimer);
-    }
+    cancelLater(opacityTimer);
     opacityTimer = later(flushOpacity, 220);
 }

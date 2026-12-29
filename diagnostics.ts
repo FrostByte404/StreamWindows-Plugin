@@ -4,7 +4,7 @@ import { ApplicationStreamingStore, ChannelRTCStore, FluxDispatcher, PopoutWindo
 
 import { layerCounts } from "./overlays";
 import { profile, readOnly, settings } from "./profiles";
-import { enabled, failures, invalidate } from "./runtime";
+import { cancelLater, enabled, failures, invalidate, later } from "./runtime";
 
 export function missing() {
     const required = {
@@ -29,7 +29,7 @@ export function trace(text: string) {
     if (log.length > 30) log.shift();
 }
 
-const version = "1.2.11";
+const version = "1.2.12";
 export const releasePage = "https://github.com/FrostByte404/StreamWindows/releases/latest";
 export let checking: AbortController | undefined;
 export let updateStatus = "";
@@ -46,25 +46,27 @@ function releaseStatus(tag: unknown) {
 export async function checkUpdates() {
     if (checking || !enabled) return;
     const controller = checking = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 8000);
+    const unavailable = "Could not check GitHub. Open Releases to check manually.";
+    const timeout = later(() => {
+        controller.abort();
+        finish(unavailable);
+    }, 8000);
+    function finish(message: string) {
+        if (checking !== controller || !enabled) return;
+        cancelLater(timeout);
+        checking = undefined;
+        updateStatus = message;
+        invalidate();
+    }
     updateStatus = "Checking GitHub…";
     invalidate();
-    let result: string;
     try {
         const response = await fetch("https://api.github.com/repos/FrostByte404/StreamWindows/releases/latest", {
             credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", signal: controller.signal
         });
         if (!response.ok) throw Error("Release unavailable");
-        result = releaseStatus((await response.json()).tag_name);
-    } catch {
-        result = "Could not check GitHub. Open Releases to check manually.";
-    } finally {
-        window.clearTimeout(timeout);
-    }
-    if (controller !== checking || !enabled) return;
-    checking = undefined;
-    updateStatus = result;
-    invalidate();
+        finish(releaseStatus((await response.json()).tag_name));
+    } catch { finish(unavailable); }
 }
 
 // Export counts and feature flags only. Layouts, identifiers, file paths,
@@ -79,7 +81,7 @@ type Activity = {
 export function diagnosticReport(activity: Activity) {
     return JSON.stringify({
         compatibility: { unavailable: health() },
-        version, build: "SW_RENDERER_1211_RELEASE", platform: /^Win/.test(navigator.platform) ? "Windows" : "Other",
+        version, build: "SW_RENDERER_1212_RELEASE", platform: /^Win/.test(navigator.platform) ? "Windows" : "Other",
         ...activity, ...layerCounts(),
         button: profile.options.button, floating: profile.options.floating,
         layouts: profile.presets.length, streamerDefaults: profile.friends.length,
