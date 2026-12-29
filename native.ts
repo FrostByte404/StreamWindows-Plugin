@@ -3,6 +3,7 @@
 // code or a free-standing BrowserWindow ID from the renderer.
 import { BrowserWindow, type IpcMainInvokeEvent, screen, type WebContents } from "electron";
 
+import { type Area, grid, maxGridCount, type Split, template, valid } from "./layout";
 import type { DesktopWindow } from "./windowState";
 
 const prefix = "DISCORD_CALL_TILE_POPOUT_";
@@ -72,7 +73,7 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[]) {
         });
     }
     return {
-        build: "SW_NATIVE_126_RELEASE",
+        build: "SW_NATIVE_127_RELEASE",
         displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
             id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),
@@ -93,25 +94,36 @@ export function pin(event: IpcMainInvokeEvent, key: string, id: number, value: b
     return win.isAlwaysOnTop();
 }
 
+function splitCell(area: Area, cell: Split) {
+    if (cell === "left" || cell === "right") return template(area, "Side by side")[cell === "left" ? 0 : 1];
+    if (!cell || typeof cell !== "object" || !Number.isInteger(cell.index) || cell.index < 0) return;
+    if ("template" in cell) {
+        if (typeof cell.template === "string") return template(area, cell.template)[cell.index];
+        return;
+    }
+    // Bound renderer-controlled work before computing a grid.
+    if (Number.isInteger(cell.count) && cell.count >= 2 && cell.count <= maxGridCount && cell.index < cell.count)
+        return grid(area, cell.count)[cell.index];
+}
+
 // Chromium can forward invisible margins between resizeTo and moveTo.
-// Compute both halves here and commit position and size together.
-export function split(event: IpcMainInvokeEvent, key: string, id: number, display: number, side: "left" | "right") {
+// Recompute the cell on the selected display and commit position and size together.
+export function split(event: IpcMainInvokeEvent, key: string, id: number, display: number, cell: Split) {
     const win = target(event, key, id);
     const destination = screen.getAllDisplays().find(d => d.id === display);
-    if (!destination || (side !== "left" && side !== "right") || win.isFullScreen() || win.isMinimized()) return false;
-    const area = destination.workArea;
-    const edge = Math.round(area.width / 2);
-    const x = side === "left" ? 0 : edge;
-    const width = side === "left" ? edge : area.width - edge;
+    if (!destination || win.isFullScreen() || win.isMinimized()) return false;
+    const { x, y, width, height } = destination.workArea;
+    const area = splitCell({ left: x, top: y, width, height }, cell);
+    if (!valid(area)) return false;
     // The helper is called for Chromium's extended margins. For a frameless
     // popout Windows paints a further one-DIP edge outside getBounds() on
-    // the left, right and bottom. Keep that edge inside the assigned half.
+    // the left, right and bottom. Keep that edge inside the assigned cell.
     const rect = win.getBounds(), content = win.getContentBounds();
     // Rounding on a scaled source can differ by one DIP on each edge.
     const border = Math.abs(content.width - rect.width) <= 2 && Math.abs(content.height - rect.height) <= 2 ? 1 : 0;
-    if (width - 2 * border < 180 || area.height - border < 100) return false;
-    const origin = { x: area.x + x + border, y: area.y };
-    const bounds = { ...origin, width: width - 2 * border, height: area.height - border };
+    if (area.width - 2 * border < 180 || area.height - border < 100) return false;
+    const origin = { x: area.left + border, y: area.top };
+    const bounds = { ...origin, width: area.width - 2 * border, height: area.height - border };
     const crossing = screen.getDisplayMatching(rect).scaleFactor !== destination.scaleFactor;
     if (win.isMaximized()) win.unmaximize();
     win.setBounds(bounds);

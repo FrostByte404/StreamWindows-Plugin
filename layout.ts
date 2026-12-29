@@ -80,21 +80,38 @@ export function correctedSize(a: Area, old: Area, ratio: number, chrome: number,
 }
 
 
+const designs: Record<string, number[][]> = {
+    "Side by side": [[0, 0, .5, 1], [.5, 0, 1, 1]],
+    "Vertical stack": [[0, 0, 1, .5], [0, .5, 1, 1]],
+    "Four-grid": [[0, 0, .5, .5], [.5, 0, 1, .5], [0, .5, .5, 1], [.5, .5, 1, 1]],
+    "One large + two small": [[0, 0, 2/3, 1], [2/3, 0, 1, .5], [2/3, .5, 1, 1]],
+    "Ultrawide": [[.25, 0, .75, 1], [0, 0, .25, 1], [.75, 0, 1, 1]],
+    "Single": [[0, 0, 1, 1]]
+};
+
 // Use shared boundaries so odd pixel counts never leave seams.
 export function template(screen: Area, name: string): Area[] {
-    const designs: Record<string, number[][]> = {
-        "Side by side": [[0, 0, .5, 1], [.5, 0, 1, 1]],
-        "Vertical stack": [[0, 0, 1, .5], [0, .5, 1, 1]],
-        "Four-grid": [[0, 0, .5, .5], [.5, 0, 1, .5], [0, .5, .5, 1], [.5, .5, 1, 1]],
-        "One large + two small": [[0, 0, 2/3, 1], [2/3, 0, 1, .5], [2/3, .5, 1, 1]],
-        "Ultrawide": [[.25, 0, .75, 1], [0, 0, .25, 1], [.75, 0, 1, 1]],
-        "Single": [[0, 0, 1, 1]]
-    };
-    return (designs[name] ?? []).map(([x, y, right, bottom]) => {
+    if (!Object.hasOwn(designs, name)) return [];
+    return designs[name].map(([x, y, right, bottom]) => {
         const left = Math.round(x * screen.width), top = Math.round(y * screen.height);
         return { left: screen.left + left, top: screen.top + top,
             width: Math.round(right * screen.width) - left, height: Math.round(bottom * screen.height) - top };
     });
+}
+
+// Saved slots contain rectangles, not the design name. Only exact matches
+// can be reconstructed on the desktop without sending window coordinates.
+export type GridCell = { count: number; index: number; };
+export type Split = "left" | "right" | GridCell | { template: string; index: number; };
+export const maxGridCount = 50;
+
+export function templateSplit(screen: Area, cell: Area): Split | undefined {
+    for (const name of Object.keys(designs)) {
+        const index = template(screen, name).findIndex(a => sameArea(a, cell));
+        if (index < 0) continue;
+        if (name === "Side by side") return index === 0 ? "left" : "right";
+        return { template: name, index };
+    }
 }
 
 // Prefer the editor's shared grid edges. For hand-sized slots a smaller

@@ -2,7 +2,7 @@
 
 import { ChannelRTCStore, FluxDispatcher, PopoutActions, PopoutWindowStore } from "@webpack/common";
 
-import { type Area, sameArea, type Slot, type Tile } from "./layout";
+import { type Area, sameArea, type Slot, type Split, type Tile } from "./layout";
 import { fault } from "./runtime";
 
 export const bar = '[data-popout-root] :is([class^="popout_"],[class*=" popout_"]) > :is([class^="titleBar_"],[class*=" titleBar_"])';
@@ -84,7 +84,7 @@ export type DesktopWindow = {
 type Desktop = {
     snapshot(keys: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
     move(key: string, id: number, display: number): Promise<boolean>;
-    split?(key: string, id: number, display: number, side: "left" | "right"): Promise<boolean>;
+    split?(key: string, id: number, display: number, cell: Split): Promise<boolean>;
     pin?(key: string, id: number, value: boolean): Promise<boolean>;
     fullscreen(key: string, id: number, full: boolean): Promise<boolean | { full: boolean; changed: boolean; }>;
     detach?(): Promise<void>;

@@ -3,21 +3,22 @@
 import * as DataStore from "@api/DataStore";
 
 import { health, trace } from "./diagnostics";
-import { activeDisplayList, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop, setPin } from "./displays";
+import { activeDisplayList, awaitingFirstMeasurement, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, monitors, movable, moves, moveToDisplay, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop, setPin } from "./displays";
 import { attachBorderless, fullscreen, releaseFullscreen } from "./fullscreen";
 import { type Area, focusAreas, grid, sameArea, slotOwner, type Tile, valid } from "./layout";
 import { account, currentAccount, generation, profile, ready, settings } from "./profiles";
 import { enabled, invalidate, later, managerKey, notify, resetPulse, safely, scheduleSync, timers } from "./runtime";
 import { voiceChannel, watched } from "./video";
-import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, liveDocument, nativeWindows, participant, pending, pinned, planned, poppedOut, titleVisible, tracked, windowArea, workArea } from "./windowState";
+import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, liveDocument, nativeWindows, participant, pending, pinned, planned, poppedOut, rendererBounds, titleVisible, tracked, windowArea, workArea } from "./windowState";
 
 let layoutTimer: number | undefined;
+let tilingSerial = 0;
 
 // Every window shares one timer, including position history.
 export const historySaves = new Set<() => void>();
 function watchWindow(tile: Tile, w: Window) {
     const doc = w.document;
-    if (!firstBounds.has(w)) firstBounds.set(w, bounds(w));
+    if (!firstBounds.has(w)) firstBounds.set(w, rendererBounds(w));
     const removeBorderless = settings.store.borderless ? attachBorderless(w) : undefined;
     const db = "StreamWindows:v1:" + account;
     const custom = planned.get(tile.key);
@@ -212,6 +213,9 @@ export function refreshWindows() {
         tracked.delete(key);
         safely(() => watchWindow(entry.tile, entry.w));
     }
+    // Applying a layout turns off Auto-tile and replaces the tracked entries.
+    // A first scan tied to the old entries can no longer supply their margins.
+    if (awaitingFirstMeasurement()) void scanDesktop(true);
     invalidate();
     scheduleSync();
 }
@@ -311,7 +315,7 @@ export function open(tile: Tile, pin: boolean, opened?: (tile: Tile, w: Window) 
         dispatch("CHANNEL_RTC_POPOUT_PARTICIPANT", participant(tile));
         dispatch("CALL_TILE_POPOUT_WINDOW_OPEN", participant(tile));
         const w = opened && getWindow(tile);
-        if (w) firstBounds.set(w, bounds(w));
+        if (w) firstBounds.set(w, rendererBounds(w));
         later(() => verify(0), 150);
     } catch (error) {
         cancelOpening(tile);
@@ -353,47 +357,82 @@ export function tileWindows(tiles: Tile[], quiet = false) {
     let moved = 0;
     for (const { area, windows } of windowGroups(tiles.map(getWindow))) {
         tileCells(area, windows.length).forEach((cell, i) => {
-            if (placeTile(windows[i], cell, area)) moved++;
+            if (placeTile(windows[i], cell, area, undefined, { count: windows.length, index: i })) moved++;
         });
     }
     if (!moved && !quiet) notify("Open at least two non-fullscreen stream windows on one monitor.");
 }
 
+// A manual layout can arrive after the document mounts but before the first
+// Electron snapshot. Recompute display groups and slots only after that scan.
+export function afterFirstMeasurement(tiles: Tile[], arrange: () => void, cancelled?: () => void) {
+    if (!awaitingFirstMeasurement()) return arrange();
+    const session = generation, serial = tilingSerial;
+    const unchanged = tiles.map(tile => {
+        const w = getWindow(tile);
+        if (!w) return () => !getWindow(tile);
+        const doc = liveDocument(w), before = rendererBounds(w);
+        const placement = placements.get(w), move = moves.get(w);
+        return () => getWindow(tile) === w && liveDocument(w) === doc && sameArea(before, rendererBounds(w))
+            && placements.get(w) === placement && moves.get(w) === move;
+    });
+    function check(remaining: number) {
+        if (!enabled || generation !== session || serial !== tilingSerial || !unchanged.every(current => current()))
+            return cancelled?.();
+        if (remaining && awaitingFirstMeasurement()) later(() => check(remaining - 1), 100);
+        else arrange();
+    }
+    check(40);
+}
+
+// A popout can mount before Electron reports its frame margins. Give the
+// first scan time to settle, with a bounded fallback if the helper stalls.
+function scheduleGrid(arrange: () => void, mounted = () => true) {
+    cancelTiling();
+    function check(remaining: number) {
+        layoutTimer = undefined;
+        const ready = mounted();
+        if (remaining && (!ready || awaitingFirstMeasurement()))
+            layoutTimer = later(() => check(remaining - 1), 200);
+        else if (ready) arrange();
+    }
+    layoutTimer = later(() => check(20), 500);
+}
+
 // Only a fresh batch gets an initial grid. Existing windows, personal
 // defaults, restored positions and explicit layout actions take precedence.
 export function initialGrid(tiles: Tile[]) {
-    const session = generation;
+    const session = generation, serial = tilingSerial;
     const opened = new Map<Tile, Window>();
-    function arrange(remaining: number) {
+    function arrange() {
         if (session !== generation || settings.store.autoTile || settings.store.remember || focusView) return;
         if (profile.options.profiles && tiles.some(t => profile.friends.some(s => s.owner === slotOwner(t)))) return;
         for (const [tile, w] of opened) {
             if (getWindow(tile) !== w || placements.has(w)) return;
+            // A first native snapshot can exclude invisible Chromium margins.
+            // Compare renderer measurements on both sides of the drag guard.
             const original = firstBounds.get(w);
-            if (original && !sameArea(original, bounds(w))) return;
-        }
-        if (tiles.some(t => tracked.get(t.key)?.w !== opened.get(t))) {
-            if (remaining) later(() => arrange(remaining - 1), 200);
-            return;
+            if (original && !sameArea(original, rendererBounds(w))) return;
         }
         tileWindows(tiles, true);
     }
     return (tile: Tile, w: Window) => {
-        if (!firstBounds.has(w)) firstBounds.set(w, bounds(w));
+        if (!firstBounds.has(w)) firstBounds.set(w, rendererBounds(w));
         opened.set(tile, w);
-        if (opened.size === tiles.length) later(() => arrange(20), 500);
+        // Apply can cancel the batch before the last window even opens.
+        if (opened.size === tiles.length && serial === tilingSerial)
+            scheduleGrid(arrange, () => tiles.every(t => tracked.get(t.key)?.w === opened.get(t)));
     };
 }
 export function queueTile() {
     if (!settings.store.autoTile || focusView) return;
-    cancelTiling();
-    layoutTimer = later(() => {
-        layoutTimer = undefined;
+    scheduleGrid(() => {
         if (settings.store.autoTile && !focusView) tileWindows(watched(), true);
-    }, 500);
+    });
 }
 
 export function cancelTiling() {
+    tilingSerial++;
     if (layoutTimer == null) return;
     window.clearTimeout(layoutTimer);
     timers.delete(layoutTimer);

@@ -15,7 +15,7 @@ import { binding, handleShortcut } from "./shortcuts";
 import { Manager } from "./ui";
 import { cameraGapUntil, incompleteCameras, reconnecting, resetVideo, titleFor, voiceChannel, watched } from "./video";
 import { bar, borderlessCSS, bounds, clearReturning, desktop, detached, dispatch, getWindow, grip, initialized, liveDocument, measureScreens, pending, pinned, planned, poppedOut, returning, sameValues, storedWindow, tracked, windowArea } from "./windowState";
-import { cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, layoutAvailability, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
+import { afterFirstMeasurement, cancelledOpens, cancelOpening, cancelTiling, historySaves, initialGrid, layoutAvailability, open, queueTile, refreshWindows, releaseWindows, resetWindows, returnTargets, tileWindows, trackWindows, undoPending, unmountedWindows, untrack } from "./windows";
 
 function run(command: Command, selected?: Tile) {
     if (!enabled) return;
@@ -37,7 +37,11 @@ function run(command: Command, selected?: Tile) {
         const tiles = selected ? targets.filter(t => t.key === selected.key) : targets;
         if (!tiles.length) return notify("Join a call with a live camera or watch a screen share first.");
         if (command === "grid" || command === "home" || command === "return") endFocus();
-        if (command === "grid") return tileWindows(tiles);
+        if (command === "grid") {
+            layoutSerial++;
+            cancelTiling();
+            return afterFirstMeasurement(tiles, () => tileWindows(tiles));
+        }
         if (command === "home") {
             const screen = window.screen as Screen & { availLeft?: number; availTop?: number; };
             let i = 0;
@@ -243,7 +247,7 @@ function applyPreset(p: Preset) {
         const w = getWindow(t);
         // Discord can expose a popout before its document mounts. Let
         // watchWindow consume the slot once it can measure the window.
-        if (w && !liveDocument(w)?.getElementById("app-mount")) {
+        if (w && (!liveDocument(w)?.getElementById("app-mount") || (desktop()?.split && tracked.get(t.key)?.w !== w))) {
             const plan = { slot, request, waiting: w };
             planned.set(t.key, plan);
             scheduleSync();
@@ -254,7 +258,7 @@ function applyPreset(p: Preset) {
             }, 5000);
         } else if (w && movable(w)) {
             initialized.add(w);
-            putSlot(t, slot, true, request);
+            afterFirstMeasurement([t], () => putSlot(t, slot, true, request), () => request.complete(false));
         }
         else if (!w && (!detached(t) || pending.has(t.key))) {
             planned.set(t.key, { slot, request });

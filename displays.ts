@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { trace } from "./diagnostics";
-import { type Area, constrain, correctedSize, displayFor, focusAreas, sameArea, scaleArea, type Slot, slotOwner, snapArea, template, type Tile, valid } from "./layout";
+import { type Area, constrain, correctedSize, displayFor, focusAreas, type GridCell, maxGridCount, sameArea, scaleArea, type Slot, slotOwner, snapArea, templateSplit, type Tile, valid } from "./layout";
 import { generation, profile } from "./profiles";
 import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
 import { watched } from "./video";
@@ -21,6 +21,10 @@ export function activeDisplayList() {
     return !!desktopAreas || !!displays?.screens.length;
 }
 let scanning: { serial: number; session: number; entries: typeof tracked; promise: Promise<boolean>; } | undefined;
+export function awaitingFirstMeasurement() {
+    return scanning?.serial === scan && scanning.session === generation && !!desktop()?.split &&
+        [...scanning.entries.values()].some(({ w }) => !nativeWindows.has(w));
+}
 export function scanDesktop(force = false) {
     if (scanning && scanning.serial === scan && scanning.session === generation
         && scanning.entries.size === tracked.size && [...tracked].every(([key, entry]) => scanning!.entries.get(key) === entry))
@@ -226,7 +230,7 @@ export function place(w: Window, a: Area) {
 }
 // A saved slot and a grid cell both describe outer bounds. Keep a fresh
 // placement identity even when the same preset is applied twice in a row.
-export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutRequest) {
+export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutRequest, gridCell?: GridCell) {
     const doc = liveDocument(w), session = generation;
     let before = bounds(w), target = { ...cell };
     const id = displayIds.get(screen), origin = windowArea(w);
@@ -421,18 +425,18 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         if (request) later(() => check(6), 200);
     }
     // A renderer move with invisible margins can cross the seam before
-    // verification runs. Let Electron set a named half in one operation.
+    // verification runs. Let Electron set the entire cell in one operation.
     const api = desktop(), state = nativeWindows.get(w);
     if (api?.split && id != null && state?.area &&
         (state.observed.width > state.area.width || state.observed.height > state.area.height)) {
-        const half = template(screen, "Side by side").findIndex(area => sameArea(area, cell));
-        if (half !== -1) {
+        const split = gridCell && gridCell.count <= maxGridCount ? gridCell : templateSplit(screen, cell);
+        if (split) {
             if (!beginPlacement(w, target)) {
                 finish(false);
                 return false;
             }
             positions.set(w, { last: before, settleUntil: Date.now() + 600 });
-            void api.split(state.key, state.id, id, half === 0 ? "left" : "right").then(ok => {
+            void api.split(state.key, state.id, id, split).then(ok => {
                 if (!current()) return;
                 if (!ok || nativeWindows.get(w)?.id !== state.id) return finish(false);
                 later(() => check(6), 200);
