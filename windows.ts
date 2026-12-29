@@ -36,15 +36,10 @@ function watchWindow(tile: Tile, w: Window) {
         };
         if (custom?.waiting && custom.waiting !== w) custom.request?.complete(false);
         else if (custom?.request && desktop()?.split) {
-            // Join the first scan after trackWindows registers all the new
-            // documents. It identifies the owned windows and their margins.
-            const { request } = custom;
-            const placement = placements.get(w), move = moves.get(w);
-            void Promise.resolve().then(() => scanDesktop(true)).then(() => {
-                if (!alive || getWindow(tile) !== w || placements.get(w) !== placement || moves.get(w) !== move)
-                    return request.complete(false);
-                apply();
-            });
+            // A second popout can supersede the scan started for this one.
+            // Wait for the current scan, including both sets of margins.
+            const cancel = () => custom.request?.complete(false);
+            afterFirstMeasurement([tile], () => alive ? apply() : cancel(), cancel);
         } else apply();
     }
     const remember = settings.store.remember && !settings.store.autoTile && !friend;
@@ -363,24 +358,41 @@ export function tileWindows(tiles: Tile[], quiet = false) {
     if (!moved && !quiet) notify("Open at least two non-fullscreen stream windows on one monitor.");
 }
 
-// A manual layout can arrive after the document mounts but before the first
-// Electron snapshot. Recompute display groups and slots only after that scan.
-export function afterFirstMeasurement(tiles: Tile[], arrange: () => void, cancelled?: () => void) {
-    if (!awaitingFirstMeasurement()) return arrange();
+// Discord can expose a popout before tracking starts. Guard each window
+// from its arrival, so a late member can join but a drag cancels the grid.
+export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[]) => void, cancelled?: () => void) {
     const session = generation, serial = tilingSerial;
-    const unchanged = tiles.map(tile => {
-        const w = getWindow(tile);
-        if (!w) return () => !getWindow(tile);
-        const doc = liveDocument(w), before = rendererBounds(w);
-        const placement = placements.get(w), move = moves.get(w);
-        return () => getWindow(tile) === w && liveDocument(w) === doc && sameArea(before, rendererBounds(w))
-            && placements.get(w) === placement && moves.get(w) === move;
-    });
+    const unchanged = new Map<Tile, (window?: Window) => boolean>();
+    // open() can wait 31 × 150 ms for Discord. Don't spend the first
+    // measurement timeout while a member of the group is still opening.
+    const openDeadline = Date.now() + 5000;
     function check(remaining: number) {
-        if (!enabled || generation !== session || serial !== tilingSerial || !unchanged.every(current => current()))
-            return cancelled?.();
-        if (remaining && awaitingFirstMeasurement()) later(() => check(remaining - 1), 100);
-        else arrange();
+        if (!enabled || generation !== session || serial !== tilingSerial) return cancelled?.();
+        let opening = false;
+        const ready: Tile[] = [];
+        for (const tile of tiles) {
+            const w = getWindow(tile);
+            const current = unchanged.get(tile);
+            if (current && !current(w)) return cancelled?.();
+            if (!w) {
+                if (pending.has(tile.key)) opening = true;
+                continue;
+            }
+            if (!current) {
+                const doc = liveDocument(w), before = rendererBounds(w);
+                const placement = placements.get(w), move = moves.get(w);
+                unchanged.set(tile, win => win === w && liveDocument(w) === doc && sameArea(before, rendererBounds(w))
+                    && placements.get(w) === placement && moves.get(w) === move);
+            }
+            const entry = tracked.get(tile.key);
+            if (!desktop()?.split || (entry?.w === w && entry.doc === liveDocument(w))) ready.push(tile);
+        }
+        if (opening && Date.now() < openDeadline) later(() => check(remaining), 100);
+        else if (remaining && (ready.length < unchanged.size || awaitingFirstMeasurement())) later(() => check(remaining - 1), 100);
+        // Never move an unmounted document. A single-slot Apply must fail,
+        // but a manual grid can still arrange the other ready windows.
+        else if (!ready.length && cancelled) cancelled();
+        else arrange(ready);
     }
     check(40);
 }

@@ -233,6 +233,14 @@ export function place(w: Window, a: Area) {
 export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutRequest, gridCell?: GridCell) {
     const doc = liveDocument(w), session = generation;
     let before = bounds(w), target = { ...cell };
+    // Between a move and its snapshot, Chromium supplies a fresh work-area
+    // object. Recover the native grid destination only on an exact match.
+    if (gridCell && !displayIds.has(screen)) {
+        const previous = nativeWindows.get(w)?.screen;
+        const matches = desktopAreas?.filter(a => sameArea(a, screen));
+        if (matches?.length === 1) screen = matches[0];
+        else if (previous && matches?.includes(previous)) screen = previous;
+    }
     const id = displayIds.get(screen), origin = windowArea(w);
     const sourceScale = displayScales.get(origin) ?? w.devicePixelRatio;
     const crossing = !sameArea(screen, origin);

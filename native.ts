@@ -73,7 +73,7 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[]) {
         });
     }
     return {
-        build: "SW_NATIVE_127_RELEASE",
+        build: "SW_NATIVE_128_RELEASE",
         displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
             id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),
@@ -121,9 +121,11 @@ export function split(event: IpcMainInvokeEvent, key: string, id: number, displa
     const rect = win.getBounds(), content = win.getContentBounds();
     // Rounding on a scaled source can differ by one DIP on each edge.
     const border = Math.abs(content.width - rect.width) <= 2 && Math.abs(content.height - rect.height) <= 2 ? 1 : 0;
-    if (area.width - 2 * border < 180 || area.height - border < 100) return false;
+    // valid(area) checks the painted minimum, including this border.
     const origin = { x: area.left + border, y: area.top };
     const bounds = { ...origin, width: area.width - 2 * border, height: area.height - border };
+    const [minWidth, minHeight] = win.getMinimumSize?.() ?? [0, 0];
+    if (bounds.width < minWidth || bounds.height < minHeight) return false;
     const crossing = screen.getDisplayMatching(rect).scaleFactor !== destination.scaleFactor;
     if (win.isMaximized()) win.unmaximize();
     win.setBounds(bounds);

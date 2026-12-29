@@ -146,9 +146,22 @@ export function displayFor(saved: Area, screens: Area[]) {
     return matches.length === 1 ? matches[0] : undefined;
 }
 
+// Preserve shared template edges even when the adjoining slot was edited.
+// A half of 1463 rounds to 732, but scaling 732 directly to 2560 gives 1281.
+const cells = Object.values(designs).flat();
+const xEdges = [...new Set(cells.flatMap(([left, , right]) => [left, right]))];
+const yEdges = [...new Set(cells.flatMap(([, top, , bottom]) => [top, bottom]))];
+function scaleEdge(offset: number, from: number, to: number, edges: number[]) {
+    // Portable layouts use unrounded fractions on a unit screen.
+    if (from > 1 && from !== to) {
+        for (const edge of edges) if (offset === Math.round(edge * from)) return Math.round(edge * to);
+    }
+    return Math.round(offset * to / from);
+}
+
 export function scaleArea(a: Area, from: Area, to: Area) {
-    const x = (n: number) => Math.round((n - from.left) * to.width / from.width);
-    const y = (n: number) => Math.round((n - from.top) * to.height / from.height);
+    const x = (n: number) => scaleEdge(n - from.left, from.width, to.width, xEdges);
+    const y = (n: number) => scaleEdge(n - from.top, from.height, to.height, yEdges);
     return constrain({ left: to.left + x(a.left), top: to.top + y(a.top),
         width: Math.max(180, x(a.left + a.width) - x(a.left)),
         height: Math.max(100, y(a.top + a.height) - y(a.top)) }, to);

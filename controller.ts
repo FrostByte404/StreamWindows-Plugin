@@ -29,6 +29,7 @@ function run(command: Command, selected?: Tile) {
                 automatic.clear();
                 recovery.clear();
                 layoutSerial++;
+                cancelTiling();
                 planned.clear();
             }
         }
@@ -38,9 +39,17 @@ function run(command: Command, selected?: Tile) {
         if (!tiles.length) return notify("Join a call with a live camera or watch a screen share first.");
         if (command === "grid" || command === "home" || command === "return") endFocus();
         if (command === "grid") {
+            // The shortcut can beat both arrivals, even when each window
+            // was opened separately and there is no startup grid.
+            const group = tiles.filter(t => pending.has(t.key) || getWindow(t));
+            if (group.length < 2) return tileWindows(group, group.some(t => pending.has(t.key)));
             layoutSerial++;
             cancelTiling();
-            return afterFirstMeasurement(tiles, () => tileWindows(tiles));
+            return afterFirstMeasurement(group, ready => {
+                const partial = ready.length < group.length;
+                tileWindows(ready, partial);
+                if (partial) notify("Some popouts were skipped. Try Tile windows again after they finish loading.");
+            });
         }
         if (command === "home") {
             const screen = window.screen as Screen & { availLeft?: number; availTop?: number; };
