@@ -2,7 +2,7 @@
 
 import { trace } from "./diagnostics";
 import { type Area, constrain, correctedSize, displayFor, focusAreas, type GridCell, maxGridCount, sameArea, scaleArea, type Slot, slotOwner, snapArea, templateSplit, type Tile, valid } from "./layout";
-import { generation, profile } from "./profiles";
+import { generation, profile, settings } from "./profiles";
 import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
 import { watched } from "./video";
 import { bar, bounds, desktop, getWindow, type LayoutRequest, liveDocument, nativeWindows, pinned, rendererBounds, requestPin, returning, storePin, titleVisible, tracked, windowArea, workArea } from "./windowState";
@@ -20,13 +20,14 @@ export function fullScreen(w: Window) {
 export function activeDisplayList() {
     return !!desktopAreas || !!displays?.screens.length;
 }
-let scanning: { serial: number; session: number; entries: typeof tracked; promise: Promise<boolean>; } | undefined;
+let scanning: { serial: number; session: number; snap: boolean; entries: typeof tracked; promise: Promise<boolean>; } | undefined;
 export function awaitingFirstMeasurement() {
     return scanning?.serial === scan && scanning.session === generation && !!desktop()?.split &&
         [...scanning.entries.values()].some(({ w }) => !nativeWindows.has(w));
 }
 export function scanDesktop(force = false) {
-    if (scanning && scanning.serial === scan && scanning.session === generation
+    const snap = profile.options.snap && !settings.store.autoTile && !focusView;
+    if (scanning && scanning.serial === scan && scanning.session === generation && scanning.snap === snap
         && scanning.entries.size === tracked.size && [...tracked].every(([key, entry]) => scanning!.entries.get(key) === entry))
         return scanning.promise;
     const api = desktop();
@@ -34,15 +35,16 @@ export function scanDesktop(force = false) {
     nextScan = Date.now() + 1000;
     const serial = ++scan, session = generation;
     const entries = new Map(tracked);
-    const promise = readDesktop(api, serial, session, entries).finally(() => {
+    const promise = readDesktop(api, serial, session, entries, snap).finally(() => {
         if (scanning?.serial === serial) scanning = undefined;
     });
-    scanning = { serial, session, entries, promise };
+    scanning = { serial, session, entries, snap, promise };
     return promise;
 }
-async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial: number, session: number, entries: typeof tracked) {
+async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial: number, session: number, entries: typeof tracked, snap: boolean) {
     try {
-        const result = await api.snapshot([...entries.keys()]);
+        const cameras = snap ? [...entries.values()].filter(e => e.tile.camera).map(e => e.tile.key) : [];
+        const result = await api.snapshot([...entries.keys()], cameras);
         if (serial !== scan || session !== generation || !enabled) return false;
         const areas = result.displays.filter(valid);
         if (!areas.length) throw Error("Empty desktop");
@@ -71,6 +73,10 @@ async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial:
                 if (after.area && (!before?.area || !sameArea(before.area, after.area) || !sameArea(before.observed, observed)))
                     changed = true;
                 nativeWindows.set(w, { ...after, screen, observed });
+                // Seed once, even if the renderer missed a resize while the
+                // camera was attached. Later scans must leave user resizes alone.
+                if (after.detachedFrom && (!before?.detachedFrom || !sameArea(before.detachedFrom, after.detachedFrom)))
+                    positions.set(w, { last: after.detachedFrom });
             } else nativeWindows.delete(w);
             if (!after?.full || before?.id !== after.id) nativeOwned.delete(w);
             if (after?.full && expanded.has(w)) restoreWindow(w, false);
@@ -601,6 +607,7 @@ export function endFocus() {
     const previous = focusView;
     if (!previous) return;
     focusView = undefined;
+    if (profile.options.snap) void scanDesktop(true);
     const screens = monitors();
     for (const [w, area] of previous.originals) {
         const original = { screen: previous.screen, area };
@@ -627,6 +634,7 @@ export function focusMode(tile: Tile) {
     endFocus();
     const originals = new Map(windows.map(w => [w, bounds(w)]));
     focusView = { key: tile.key, originals, screen };
+    if (profile.options.snap) void scanDesktop(true);
     try {
         windows.forEach((w, i) => place(w, areas[i]));
         main.focus?.();
@@ -657,7 +665,8 @@ export function checkFocus(tiles: Tile[]) {
 // Wait for movement to settle. Never fight a drag, a tile operation or fullscreen.
 export const positions = new WeakMap<Window, { last: Area; before?: Area; settleUntil?: number; verify?: () => void; }>();
 export function adjust(w: Window, areas: Map<Window, Area>) {
-    if (focusView?.originals.has(w)) { positions.delete(w); return; }
+    const state = nativeWindows.get(w);
+    if (focusView?.originals.has(w) || state?.attached) { positions.delete(w); return; }
     const a = areas.get(w)!, s = windowArea(w), prev = positions.get(w);
     const same = (b?: Area) => b && b.left === a.left && b.top === a.top && b.width === a.width && b.height === a.height;
     // A new or programmatically positioned window must settle before we
@@ -698,6 +707,12 @@ export function adjust(w: Window, areas: Map<Window, Area>) {
     }
     const old = prev.before;
     if (!old) return;
+    // A camera can settle before the snapshot reporting its new parent.
+    // Never run aspect correction against that older measurement.
+    if (profile.options.snap && state?.area && tracked.get(state.key)?.tile.camera && !sameArea(state.observed, rendererBounds(w))) {
+        void scanDesktop(true);
+        return;
+    }
     prev.before = undefined;
     let target = a;
     if (profile.options.aspect && (old.width !== a.width || old.height !== a.height)) {

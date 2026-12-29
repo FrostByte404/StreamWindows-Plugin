@@ -8,8 +8,6 @@ import { fault } from "./runtime";
 export const bar = '[data-popout-root] :is([class^="popout_"],[class*=" popout_"]) > :is([class^="titleBar_"],[class*=" titleBar_"])';
 export const grip = "vc-stream-windows-grip";
 export function borderlessCSS(compact: boolean, full = false) {
-    // A native drag region can stop delivering mouse events. Its visibility
-    // must not depend on a hover timer or mouseleave.
     return `
         ${bar} {
             display: ${compact ? "none" : "flex"} !important;
@@ -26,6 +24,10 @@ export function borderlessCSS(compact: boolean, full = false) {
             background: rgb(20 22 28 / 75%); z-index: 2147483646;
             display: grid; place-items: center; user-select: none;
             -webkit-app-region: drag; app-region: drag;
+        }
+        #${grip}[data-sw-idle="true"] {
+            opacity: 0; pointer-events: none;
+            -webkit-app-region: no-drag; app-region: no-drag;
         }
         #${grip}::before {
             content: ""; width: 45%; height: 4px; border-radius: 2px;
@@ -79,10 +81,10 @@ export function workArea(s: Screen): Area {
 // Keep IDs in memory only. Portable layouts contain rectangles, never IDs.
 export type DesktopWindow = {
     key: string; id: number; full: boolean; pinned?: boolean;
-    minimized?: boolean; area?: Area; display?: number;
+    minimized?: boolean; area?: Area; display?: number; attached?: boolean; detachedFrom?: Area;
 };
 type Desktop = {
-    snapshot(keys: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
+    snapshot(keys: string[], cameras?: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
     move(key: string, id: number, display: number): Promise<boolean>;
     split?(key: string, id: number, display: number, cell: Split): Promise<boolean>;
     pin?(key: string, id: number, value: boolean): Promise<boolean>;

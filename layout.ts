@@ -63,6 +63,7 @@ export function matchSlots(tiles: Tile[], slots: Slot[]) {
     return pairs;
 }
 
+export const snapDistance = 12;
 export function snapArea(a: Area, s: Area, others: Area[]) {
     const dx = [s.left - a.left, s.left + s.width - a.left - a.width];
     const dy = [s.top - a.top, s.top + s.height - a.top - a.height];
@@ -70,7 +71,7 @@ export function snapArea(a: Area, s: Area, others: Area[]) {
         if (a.top < b.top + b.height && b.top < a.top + a.height) dx.push(b.left - a.left - a.width, b.left + b.width - a.left);
         if (a.left < b.left + b.width && b.left < a.left + a.width) dy.push(b.top - a.top - a.height, b.top + b.height - a.top);
     }
-    const nearest = (offsets: number[]) => offsets.filter(d => Math.abs(d) <= 12).sort((x, y) => Math.abs(x) - Math.abs(y))[0] ?? 0;
+    const nearest = (offsets: number[]) => offsets.filter(d => Math.abs(d) <= snapDistance).sort((x, y) => Math.abs(x) - Math.abs(y))[0] ?? 0;
     return { ...a, left: a.left + nearest(dx), top: a.top + nearest(dy) };
 }
 export function correctedSize(a: Area, old: Area, ratio: number, chrome: number, side = 0) {

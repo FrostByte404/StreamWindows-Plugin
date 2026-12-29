@@ -588,7 +588,7 @@ function Support({ model: m }: Props) {
     const [report, setReport] = useState("");
     return <>
         <div className="vc-sw-card">
-            <Row title="StreamWindows 1.2.8" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+            <Row title="StreamWindows 1.2.9" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
             </Row>
@@ -623,7 +623,7 @@ function PageContent({ page, model: m, draft, edit, design }: Props & Design & {
         </>;
         case "Appearance": return <>
             {toggle("borderless", "Borderless fullscreen", "Keep the title bar until fullscreen. Double-click the picture or use the fullscreen shortcut.")}
-            <Toggle model={m} option="compactBar" label="Compact bar" requires="borderless" hint="Use a smaller drag handle." />
+            <Toggle model={m} option="compactBar" label="Compact bar" requires="borderless" hint="The drag handle hides after 1.5 seconds without movement." />
             {toggle("floating", "Floating controls", "Hover near the bottom center of a popped-out stream to see its controls.")}
             <label className="vc-sw-row vc-sw-child">
                 <div><strong>Control opacity</strong><small>{m.config.floating ? m.profile.opacity + "%" : "Enable Floating controls to adjust opacity."}</small></div>
@@ -632,7 +632,7 @@ function PageContent({ page, model: m, draft, edit, design }: Props & Design & {
             </label>
         </>;
         case "Windows": return <>
-            {toggle("snap", "Snap to edges", "Align edges within 12 pixels of another stream or a display after dragging.")}
+            {toggle("snap", "Snap to edges", "Align edges within 12 pixels. Drag a camera to a stream corner to keep it above the stream.")}
             {toggle("aspect", "Match video shape", "Fit the video ratio after a resize. Uses 16:9 until video dimensions load.")}
             {toggle("remember", "Remember each call", "Restore the last window position and size for each video.")}
             <button onClick={() => void m.detectDisplays()}>Find displays</button>
@@ -748,19 +748,35 @@ const launcherCSS = `
 .vc-sw-launch:focus-visible {outline:2px solid white; outline-offset:2px}
 `;
 
-const launcherIdleMs = 2500;
-
-function ManagerButton({ model: m, host, w }: Props & { host: HTMLElement; w?: Window; }) {
+function usePointerIdle(host: HTMLElement | null, control: "launcher" | "grip") {
     const [idle, setIdle] = useState(false);
     React.useEffect(() => {
+        if (!host) return;
         const view = host.ownerDocument.defaultView;
         if (!view) return;
+        const grip = control === "grip";
+        const delay = grip ? 1500 : 2500;
+        const interval = grip ? 100 : delay;
+        const target = grip ? host.ownerDocument : host;
         let timer: number | undefined;
         let deadline = 0;
+        let x: number, y: number;
         const onIdle = () => {
-            const remaining = deadline - view.performance.now();
-            if (remaining > 0) timer = view.setTimeout(onIdle, remaining);
-            else hide();
+            const now = view.performance.now();
+            // A native drag consumes pointer events. Sample its position only
+            // while the grip is visible, so a short drag cannot double the wait.
+            if (grip && (view.screenX !== x || view.screenY !== y)) {
+                x = view.screenX;
+                y = view.screenY;
+                deadline = now + delay;
+            }
+            const remaining = deadline - now;
+            if (remaining > 0) {
+                timer = view.setTimeout(onIdle, Math.min(interval, remaining));
+                return;
+            }
+            timer = undefined;
+            setIdle(true);
         };
         const hide = () => {
             view.clearTimeout(timer);
@@ -770,26 +786,39 @@ function ManagerButton({ model: m, host, w }: Props & { host: HTMLElement; w?: W
         // Pointer movements only extend the deadline. Keep one timer per active
         // video and avoid rendering or resetting a timer on every mouse event.
         const reveal = () => {
-            deadline = view.performance.now() + launcherIdleMs;
+            deadline = view.performance.now() + delay;
             if (timer != null) return;
+            if (grip) {
+                x = view.screenX;
+                y = view.screenY;
+            }
             setIdle(false);
-            timer = view.setTimeout(onIdle, launcherIdleMs);
+            timer = view.setTimeout(onIdle, interval);
         };
         reveal();
-        host.addEventListener("pointerenter", reveal);
-        host.addEventListener("pointermove", reveal, true);
-        host.addEventListener("pointerdown", reveal, true);
-        host.addEventListener("pointerleave", hide);
-        view.addEventListener("blur", hide);
+        target.addEventListener("pointermove", reveal, true);
+        if (!grip) {
+            host.addEventListener("pointerenter", reveal);
+            host.addEventListener("pointerdown", reveal, true);
+            host.addEventListener("pointerleave", hide);
+            view.addEventListener("blur", hide);
+        }
         return () => {
             view.clearTimeout(timer);
-            host.removeEventListener("pointerenter", reveal);
-            host.removeEventListener("pointermove", reveal, true);
-            host.removeEventListener("pointerdown", reveal, true);
-            host.removeEventListener("pointerleave", hide);
-            view.removeEventListener("blur", hide);
+            target.removeEventListener("pointermove", reveal, true);
+            if (!grip) {
+                host.removeEventListener("pointerenter", reveal);
+                host.removeEventListener("pointerdown", reveal, true);
+                host.removeEventListener("pointerleave", hide);
+                view.removeEventListener("blur", hide);
+            }
         };
-    }, [host]);
+    }, [host, control]);
+    return idle;
+}
+
+function ManagerButton({ model: m, host, w }: Props & { host: HTMLElement; w?: Window; }) {
+    const idle = usePointerIdle(host, "launcher");
     const shortcut = m.config.shortcuts ? " · " + m.keyLabel(m.profile.keys.manager) : "";
     return <>
         <style>{launcherCSS}</style>
@@ -811,6 +840,8 @@ function ManagerButton({ model: m, host, w }: Props & { host: HTMLElement; w?: W
 // when Discord makes app-mount the fullscreen element.
 function PopoutControls({ tile, model: m, host, w }: StreamProps & { host: HTMLElement; w: Window; }) {
     const floating = m.options.floating;
+    const full = m.fullScreen(w);
+    const gripIdle = usePointerIdle(m.config.borderless && !full ? host : null, "grip");
     const [hover, setHover] = useState(false);
     const [dragging, setDragging] = useState(false);
     // Observe proximity without covering the video with a transparent hit target.
@@ -840,10 +871,10 @@ function PopoutControls({ tile, model: m, host, w }: StreamProps & { host: HTMLE
             style={{ position: "fixed", top: "12%", left: "50%", transform: "translateX(-50%)", zIndex: 2147483647,
                 padding: "12px 18px", borderRadius: 8, color: "white", background: "#4955c9", cursor: "pointer" }}
             onClick={e => { e.stopPropagation(); void m.fullscreen(w, true); }}>Enter fullscreen</button>}
-        {!m.config.borderless && m.fullScreen(w) && <style>{m.fullscreenCSS}</style>}
+        {!m.config.borderless && full && <style>{m.fullscreenCSS}</style>}
         {m.config.borderless && <>
-            <style>{m.borderlessCSS(m.config.compactBar, m.fullScreen(w))}</style>
-            <div id={m.grip} title="Drag to move this stream" />
+            <style>{m.borderlessCSS(m.config.compactBar, full)}</style>
+            <div id={m.grip} data-sw-idle={gripIdle} title="Drag to move this stream" />
         </>}
         {m.options.floating && <>
             <style>{controlsCSS}</style>

@@ -45,8 +45,7 @@ function run(command: Command, selected?: Tile) {
             if (group.length < 2) return tileWindows(group, group.some(t => pending.has(t.key)));
             layoutSerial++;
             cancelTiling();
-            return afterFirstMeasurement(group, ready => {
-                const partial = ready.length < group.length;
+            return afterFirstMeasurement(group, (ready, partial) => {
                 tileWindows(ready, partial);
                 if (partial) notify("Some popouts were skipped. Try Tile windows again after they finish loading.");
             });
@@ -368,6 +367,7 @@ function refreshState() {
         endFocus();
         delayedWindows.clear();
         log.length = 0;
+        if (account) resetDisplays();
         releaseWindows();
         stopInline();
         for (const t of pending.values()) safely(() => undoPending(t));
@@ -514,6 +514,7 @@ function changeSetting(key: Setting, value: boolean) {
     }
     if (key === "autoTile" || key === "snap" || key === "aspect") {
         for (const { w } of tracked.values()) positions.delete(w);
+        if (key !== "aspect" && tracked.size) void scanDesktop(true);
     }
     if (key === "autoTile") queueTile();
     if (key === "audio" && value) syncAudio(watched(), true);

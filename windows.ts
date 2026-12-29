@@ -9,7 +9,7 @@ import { type Area, focusAreas, grid, sameArea, slotOwner, type Tile, valid } fr
 import { account, currentAccount, generation, profile, ready, settings } from "./profiles";
 import { enabled, invalidate, later, managerKey, notify, resetPulse, safely, scheduleSync, timers } from "./runtime";
 import { voiceChannel, watched } from "./video";
-import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, liveDocument, nativeWindows, participant, pending, pinned, planned, poppedOut, rendererBounds, titleVisible, tracked, windowArea, workArea } from "./windowState";
+import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, liveDocument, nativeWindows, participant, pending, pinned, planned, poppedOut, rendererBounds, returning, titleVisible, tracked, windowArea, workArea } from "./windowState";
 
 let layoutTimer: number | undefined;
 let tilingSerial = 0;
@@ -224,9 +224,14 @@ type Cancellation = {
     arrival?: { w: Window; doc: Document; };
 };
 export const cancelledOpens = new Map<string, Cancellation>();
+// A late arrival or another Pop out clears cancelledOpens by key. Keep the
+// original request's cancellation visible to any grid still waiting for it.
+const cancelledRequests = new WeakSet<Tile>();
 export function cancelOpening(tile: Tile) {
     planned.get(tile.key)?.request?.complete(false);
-    const cancel = pending.has(tile.key) && !getWindow(tile);
+    const request = pending.get(tile.key);
+    const cancel = request && !getWindow(tile);
+    if (cancel) cancelledRequests.add(request);
     undoPending(tile);
     if (cancel && tile.channelId === voiceChannel() && currentAccount() === account) {
         cancelledOpens.set(tile.key, { tile, until: Date.now() + 5000, returned: !poppedOut(tile) });
@@ -360,9 +365,10 @@ export function tileWindows(tiles: Tile[], quiet = false) {
 
 // Discord can expose a popout before tracking starts. Guard each window
 // from its arrival, so a late member can join but a drag cancels the grid.
-export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[]) => void, cancelled?: () => void) {
+export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[], partial: boolean) => void, cancelled?: () => void) {
     const session = generation, serial = tilingSerial;
-    const unchanged = new Map<Tile, (window?: Window) => boolean>();
+    const members = new Map(tiles.map(tile => [tile, pending.get(tile.key)]));
+    const observed = new Map<Tile, { w: Window; unchanged: () => boolean; }>();
     // open() can wait 31 × 150 ms for Discord. Don't spend the first
     // measurement timeout while a member of the group is still opening.
     const openDeadline = Date.now() + 5000;
@@ -370,10 +376,17 @@ export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[]) =>
         if (!enabled || generation !== session || serial !== tilingSerial) return cancelled?.();
         let opening = false;
         const ready: Tile[] = [];
-        for (const tile of tiles) {
+        for (const [tile, request] of members) {
+            const current = observed.get(tile);
+            // Drop only the returned window or cancelled opening. A late
+            // arrival or a replacement must not inherit the old request.
+            if ((current && returning.has(current.w)) || (request && cancelledRequests.has(request))) {
+                members.delete(tile);
+                observed.delete(tile);
+                continue;
+            }
             const w = getWindow(tile);
-            const current = unchanged.get(tile);
-            if (current && !current(w)) return cancelled?.();
+            if (current && (current.w !== w || !current.unchanged())) return cancelled?.();
             if (!w) {
                 if (pending.has(tile.key)) opening = true;
                 continue;
@@ -381,18 +394,18 @@ export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[]) =>
             if (!current) {
                 const doc = liveDocument(w), before = rendererBounds(w);
                 const placement = placements.get(w), move = moves.get(w);
-                unchanged.set(tile, win => win === w && liveDocument(w) === doc && sameArea(before, rendererBounds(w))
-                    && placements.get(w) === placement && moves.get(w) === move);
+                observed.set(tile, { w, unchanged: () => liveDocument(w) === doc && sameArea(before, rendererBounds(w))
+                    && placements.get(w) === placement && moves.get(w) === move });
             }
             const entry = tracked.get(tile.key);
             if (!desktop()?.split || (entry?.w === w && entry.doc === liveDocument(w))) ready.push(tile);
         }
         if (opening && Date.now() < openDeadline) later(() => check(remaining), 100);
-        else if (remaining && (ready.length < unchanged.size || awaitingFirstMeasurement())) later(() => check(remaining - 1), 100);
+        else if (remaining && (ready.length < observed.size || awaitingFirstMeasurement())) later(() => check(remaining - 1), 100);
         // Never move an unmounted document. A single-slot Apply must fail,
         // but a manual grid can still arrange the other ready windows.
         else if (!ready.length && cancelled) cancelled();
-        else arrange(ready);
+        else arrange(ready, ready.length < members.size);
     }
     check(40);
 }

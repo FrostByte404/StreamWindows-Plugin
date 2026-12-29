@@ -87,7 +87,7 @@ export const settings = definePluginSettings({
     },
     compactBar: {
         type: OptionType.BOOLEAN,
-        description: "With Borderless enabled, replace the windowed title bar with a small drag handle at the top center.",
+        description: "With Borderless enabled, replace the title bar with a top-center drag handle. It hides after 1.5 seconds without pointer movement.",
         default: false,
         onChange: hostChanged
     },
