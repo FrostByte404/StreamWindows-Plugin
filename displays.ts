@@ -5,7 +5,7 @@ import { type Area, constrain, correctedSize, displayFor, focusAreas, type GridC
 import { generation, profile, settings } from "./profiles";
 import { clearStatus, enabled, feedback, invalidate, later, resetPulse, safely } from "./runtime";
 import { watched } from "./video";
-import { bar, bounds, desktop, getWindow, type LayoutRequest, liveDocument, nativeWindows, pinned, rendererBounds, requestPin, returning, storePin, titleVisible, tracked, windowArea, windowPlacement, workArea } from "./windowState";
+import { bar, bounds, desktop, getWindow, type LayoutRequest, liveDocument, nativeWindows, pinned, rendererBounds, requestPin, returning, storePin, titleVisible, tracked, windowArea, type WindowMeasurement, windowPlacement, workArea } from "./windowState";
 
 const displayIds = new WeakMap<Area, number>();
 const displayScales = new WeakMap<Area, number>();
@@ -66,7 +66,7 @@ async function readDesktop(api: NonNullable<ReturnType<typeof desktop>>, serial:
             if (tracked.get(key) !== entry || transitioning.has(w)) continue;
             const before = nativeWindows.get(w), after = states.get(key);
             if (before?.full !== after?.full || before?.pinned !== after?.pinned || before?.minimized !== after?.minimized ||
-                before?.display !== after?.display) changed = true;
+                before?.display !== after?.display || before?.overlay !== after?.overlay) changed = true;
             if (after) {
                 const screen = desktopAreas?.find(a => displayIds.get(a) === after.display);
                 const observed = rendererBounds(w);
@@ -107,16 +107,21 @@ function pendingPin(w: Window) {
     const request = pinRequests.get(w);
     if (request?.session === generation && request.doc === liveDocument(w)) return request.value;
 }
+// A camera pinned by the overlay should not cover other apps after a
+// switch to Side by side. A manual pin or a saved layout takes ownership.
+let overlayPins = new WeakSet<Window>();
+export function independentPin(t: Tile) {
+    const w = getWindow(t);
+    return !(w && overlayPins.has(w)) && isPinned(t, w);
+}
 export function isPinned(t: Tile, w = getWindow(t)) {
     return (w && (pendingPin(w) ?? nativeWindows.get(w)?.pinned)) ?? storePin(t) ?? pinned.get(t.key) ?? false;
 }
-// Electron emits no change when Discord pins a camera that is already
-// temporarily topmost. Record the intent without echoing it back to Discord.
+// Confirm Discord's own pins at the same Windows level. A pin on a
+// temporarily raised camera also transfers ownership without a flag change.
 export function onPinRequest(key: string, value: boolean) {
     const entry = tracked.get(key);
-    // A drop can precede the first snapshot that reports the attachment.
-    if (!enabled || !profile.options.snap || typeof value !== "boolean" || !entry?.tile.camera ||
-        getWindow(entry.tile) !== entry.w || !nativeWindows.has(entry.w) || pendingPin(entry.w) === value) return;
+    if (!enabled || typeof value !== "boolean" || !entry || getWindow(entry.tile) !== entry.w || pendingPin(entry.w) === value) return;
     setPin(entry.tile, value, true);
 }
 export function setPin(t: Tile, value: boolean, fromDiscord = false) {
@@ -130,12 +135,13 @@ export function setPin(t: Tile, value: boolean, fromDiscord = false) {
         return false;
     };
     const before = isPinned(t, w);
+    overlayPins.delete(w);
     pinRequests.set(w, request);
     pinned.set(t.key, value);
     const sent = fromDiscord || requestPin(t, value);
     invalidate();
     // Allow Discord to finish first, including when the document is still
-    // mounting. The helper only writes if the owned window disagrees.
+    // mounting. The helper confirms the level as well as the pin flag.
     const confirm = async () => {
         if (!current()) return;
         const api = desktop();
@@ -183,6 +189,13 @@ export function monitors(windows?: (Window | undefined)[]) {
     if (next.length !== fallbackDisplays.length || next.some((area, i) => !sameArea(area, fallbackDisplays[i])))
         fallbackDisplays = next;
     return fallbackDisplays;
+}
+// A topology refresh replaces every area object, including unchanged screens.
+// Prefer the native ID to avoid sending video to replacement hardware.
+export function currentDisplay(destination: Area) {
+    const id = displayIds.get(destination);
+    const matches = monitors().filter(s => sameArea(s, destination) && (id == null || displayIds.get(s) === id));
+    return matches.length === 1 ? matches[0] : undefined;
 }
 function reportDisplays(desktop: boolean) {
     const count = monitors().length;
@@ -250,6 +263,37 @@ export function place(w: Window, a: Area, destination?: Area) {
     positions.set(w, { last: bounds(w), settleUntil: Date.now() + 600 });
     return true;
 }
+function needsNativeFrame({ area, observed, supportsStreamWindowSplit }: WindowMeasurement) {
+    return area && (supportsStreamWindowSplit || observed.width > area.width || observed.height > area.height);
+}
+
+// Only an in-memory Undo slot can carry the helper's single-use token.
+// A portable preset or a slot rescaled for a different monitor never gets one.
+const undoTokens = new WeakMap<Area, number>();
+export function rememberForUndo(w: Window, slot: Slot) {
+    const api = desktop(), state = nativeWindows.get(w);
+    if (!state || !needsNativeFrame(state) || !api?.rememberBounds || !api.restoreBounds) return;
+    const initial = rendererBounds(w);
+    let measured: Area | undefined;
+    const ready = api.rememberBounds(state.key, state.id).then(saved => {
+        const screen = desktopAreas?.find(a => displayIds.get(a) === saved?.display);
+        if (!saved || !screen || !valid(saved.area)) return false;
+        measured = saved.raw ?? saved.area;
+        slot.screen = screen;
+        slot.area = saved.area;
+        undoTokens.set(saved.area, saved.token);
+        return true;
+    }, () => false);
+    return {
+        ready,
+        unchanged() {
+            // A resize completed before Apply can reach Chromium during the read.
+            const now = rendererBounds(w);
+            return sameArea(now, initial) || !!measured && sameArea(now, measured);
+        }
+    };
+}
+
 // A saved slot and a grid cell both describe outer bounds. Keep a fresh
 // placement identity even when the same preset is applied twice in a row.
 export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutRequest, gridCell?: GridCell) {
@@ -457,15 +501,26 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
     // A renderer move with invisible margins can cross the seam before
     // verification runs. Let Electron set the entire cell in one operation.
     const api = desktop(), state = nativeWindows.get(w);
-    if (api?.split && id != null && state?.area &&
-        (state.supportsStreamWindowSplit || state.observed.width > state.area.width || state.observed.height > state.area.height)) {
-        const split = gridCell && gridCell.count <= maxGridCount ? gridCell : templateSplit(screen, cell);
-        if (split) {
-            if (!beginPlacement(w, target)) {
-                finish(false);
-                return false;
-            }
-            positions.set(w, { last: before, settleUntil: Date.now() + 600 });
+    function commitNative(windowId: number, place: () => Promise<boolean>) {
+        if (!beginPlacement(w, target)) {
+            finish(false);
+            return false;
+        }
+        positions.set(w, { last: before, settleUntil: Date.now() + 600 });
+        void place().then(ok => {
+            if (!current()) return;
+            if (!ok || nativeWindows.get(w)?.id !== windowId) return finish(false);
+            later(() => check(6), 200);
+        }, () => { if (current()) finish(false); });
+        return true;
+    }
+    const undo = undoTokens.get(cell), restore = api?.restoreBounds;
+    if (undo != null && restore && state && id != null)
+        return commitNative(state.id, () => restore(state.key, state.id, id, undo));
+    const split = api?.split;
+    if (split && id != null && state?.area && needsNativeFrame(state)) {
+        const shape = gridCell && gridCell.count <= maxGridCount ? gridCell : templateSplit(screen, cell, !!api.dockCamera);
+        if (shape) {
             // A transparent or thin-frame popout has no extra painted edge.
             // A resize frame gives Chromium symmetric invisible side margins.
             // Comparing just the widths mistakes stale outer sizes for a frame.
@@ -475,12 +530,7 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
             const dx = state.area.left + border - state.observed.left;
             const extra = state.observed.width - state.area.width + 2 * border;
             const resizeFrame = dx > 0 && dx <= 16 && Math.abs(extra - 2 * dx) <= 2;
-            void api.split(state.key, state.id, id, split, resizeFrame).then(ok => {
-                if (!current()) return;
-                if (!ok || nativeWindows.get(w)?.id !== state.id) return finish(false);
-                later(() => check(6), 200);
-            }, () => { if (current()) finish(false); });
-            return true;
+            return commitNative(state.id, () => split(state.key, state.id, id, shape, resizeFrame));
         }
     }
     if (!send()) {
@@ -572,10 +622,13 @@ export function putSlot(t: Tile, slot: Slot, position = true, request?: LayoutRe
     if (request && !request.current()) return;
     if (!w || !valid(slot.area)) return request?.complete(false);
     if (position && movable(w)) {
+        request?.placed?.(t, w);
         if (valid(slot.screen)) positionOnDisplay(w, slot, monitors(), request);
         else placeTile(w, slot.area, windowArea(w), request);
     } else request?.complete(false);
+    const automatic = request?.automaticPin?.(t);
     setPin(t, slot.pin);
+    if (automatic) overlayPins.add(w);
 }
 // Keep temporary fallback positions separate from the preferred display.
 type Placement = Pick<Slot, "screen" | "area">;
@@ -804,6 +857,7 @@ export function invalidateScan() { scan++; }
 export function resetDisplays() {
     void desktop()?.detach?.().catch(() => {});
     displays = desktopAreas = undefined;
+    overlayPins = new WeakSet();
     scan++;
     scanning = undefined;
     nextScan = 0;

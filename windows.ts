@@ -7,22 +7,29 @@ import { activeDisplayList, awaitingFirstMeasurement, delayedWindows, displaced,
 import { attachBorderless, fullscreen, releaseFullscreen } from "./fullscreen";
 import { type Area, focusAreas, grid, sameArea, type Slot, slotOwner, type Tile, valid } from "./layout";
 import { account, currentAccount, generation, profile, ready, settings } from "./profiles";
-import { cancelLater, enabled, invalidate, later, managerKey, notify, resetPulse, safely, scheduleSync } from "./runtime";
+import { cancelLater, enabled, failures, feedback, invalidate, later, managerKey, notify, resetPulse, safely, scheduleSync } from "./runtime";
 import { voiceChannel, watched } from "./video";
 import { bounds, desktop, detached, dispatch, firstBounds, getWindow, initialized, type LayoutRequest, liveDocument, nativeWindows, type Opening, participant, pending, pinned, planned, poppedOut, rendererBounds, returning, stalePopouts, storedWindow, titleVisible, tracked, windowArea, workArea } from "./windowState";
 
 let layoutTimer: number | undefined;
 let tilingSerial = 0;
 const openingPoll = 150, openingTimeout = 5000;
+// An arrived window can still need a full mount interval after a lookup fault.
+const lookupTimeout = openingTimeout * 2;
 
 // Every window shares one timer, including position history.
 export const historySaves = new Set<() => void>();
+// The opening poll can finish before the document mounts.
+type DisplayOpening = { opening: Opening; rejected?: boolean; restore?: () => void; };
+const displayOpenings = new Map<string, DisplayOpening>();
+
 function watchWindow(tile: Tile, w: Window) {
     const doc = w.document;
     if (!firstBounds.has(w)) firstBounds.set(w, rendererBounds(w));
     const removeBorderless = settings.store.borderless ? attachBorderless(w) : undefined;
     const db = "StreamWindows:v1:" + account;
     const custom = planned.get(tile.key);
+    const directed = !custom && displayOpenings.get(tile.key);
     const first = !initialized.has(w);
     let alive = true, historyReady = false;
     if (ready) initialized.add(w);
@@ -30,11 +37,12 @@ function watchWindow(tile: Tile, w: Window) {
     if (custom || (first && friend)) {
         planned.delete(tile.key);
         const slot = custom?.slot ?? friend!;
-        const apply = () => {
+        const apply = (position = !directed) => {
             // Explicit pinning may arrive before or after the popout document mounts.
             const target = !custom && pinned.has(tile.key) ? { ...slot, pin: pinned.get(tile.key)! } : slot;
-            putSlot(tile, target, !settings.store.autoTile, custom?.request);
+            putSlot(tile, target, position && !settings.store.autoTile, custom?.request);
         };
+        if (directed) directed.restore = () => { if (alive) apply(true); };
         if ((custom?.waiting && custom.waiting !== w) || (custom?.mounted && custom.mounted !== doc))
             custom.request?.complete(false);
         else if (custom?.request && desktop()?.split) {
@@ -48,7 +56,7 @@ function watchWindow(tile: Tile, w: Window) {
     let last = bounds(w), written = false;
     type Layout = Record<string, Area>;
     const save = (force = false) => {
-        if (!remember || !historyReady || w.closed || settings.store.autoTile || !movable(w)
+        if (!remember || !historyReady || displayOpenings.has(tile.key) || w.closed || settings.store.autoTile || !movable(w)
             || displaced.has(w) || delayedWindows.has(w) || focusView?.originals.has(w)) return;
         const area = bounds(w);
         if (!valid(area) || area.left <= -30000 || area.top <= -30000) return;
@@ -63,7 +71,7 @@ function watchWindow(tile: Tile, w: Window) {
     const closing = () => save(true);
     if (remember) {
         const original = last;
-        DataStore.get<Layout>(db).then(layout => {
+        const restore = (layout?: Layout) => {
             if (!alive || w.closed || fullScreen(w) || settings.store.autoTile) return;
             if (custom || !first || focusView?.originals.has(w)) return;
             const area = layout?.[tile.key];
@@ -72,6 +80,11 @@ function watchWindow(tile: Tile, w: Window) {
             if (activeDisplayList() && !titleVisible(area, monitors()))
                 moveToDisplay(w, workArea(window.screen));
             else place(w, area);
+        };
+        DataStore.get<Layout>(db).then(layout => {
+            // The history read and a rejected destination can finish in either order.
+            if (directed && !directed.rejected) directed.restore = () => restore(layout);
+            else restore(layout);
         }).catch(e => console.error("[StreamWindows] Restore failed", e)).finally(() => {
             if (!alive || w.closed) return;
             historyReady = true;
@@ -146,7 +159,7 @@ export function waitForMount(tile: Tile, w: Window, slot: Slot, request: LayoutR
         if (planned.get(tile.key) !== plan) return;
         planned.delete(tile.key);
         request.complete(false);
-    }, openingTimeout);
+    }, failures.has("getWindow") ? lookupTimeout : openingTimeout);
 }
 
 function recordArrival(tile: Tile, w: Window, doc: Document) {
@@ -275,6 +288,7 @@ export function trackWindows(tiles: Tile[]) {
 }
 
 export function releaseWindows() {
+    displayOpenings.clear();
     rewatched = new WeakMap();
     closedShares.clear();
     stalePopouts.clear();
@@ -435,6 +449,21 @@ export function createOpener(pin = false, opened?: (tile: Tile, w: Window) => vo
             live ??= new Set(watched().map(t => t.key));
             const w = getWindow(tile);
             const gone = !live.has(key);
+            // During a lookup fault watched() is empty even for a live video.
+            // Bind a late arrival to this Apply, but let watchWindow wait
+            // for its mount. A missing window keeps its original deadline.
+            const interrupted = gone && failures.has("getWindow");
+            if (interrupted && displayOpenings.get(key)?.opening === opening) {
+                if (w) opening.arrival ??= { w, doc: liveDocument(w)! };
+                if (elapsed < (w ? lookupTimeout : openingTimeout)) continue;
+                displayOpenings.delete(key);
+                feedback("Could not move the popout. Check again and choose a display.");
+            }
+            const paused = interrupted ? planned.get(key) : undefined;
+            if (paused?.request?.current() && elapsed < (w ? lookupTimeout : openingTimeout)) {
+                if (w && !paused.waiting && !paused.mounted) waitForMount(tile, w, paused.slot, paused.request);
+                continue;
+            }
             if (!w && !gone && elapsed < openingTimeout) continue;
             waiting.delete(opening);
             safely(() => {
@@ -467,7 +496,8 @@ export function createOpener(pin = false, opened?: (tile: Tile, w: Window) => vo
             });
         }
         if (waiting.size) {
-            const delay = Math.min(openingPoll, openingTimeout - elapsed);
+            const deadline = elapsed < openingTimeout ? openingTimeout : lookupTimeout;
+            const delay = Math.min(openingPoll, deadline - elapsed);
             later(() => verify(elapsed + delay), delay);
         }
     }
@@ -532,17 +562,42 @@ export function tileWindows(tiles: Tile[], quiet = false) {
     if (!moved && !quiet) notify("Open at least two non-fullscreen stream windows on one monitor.");
 }
 
+// A display choice owns only this opening. Keep default pins, but defer
+// automatic placement until the popout has moved or the choice is cancelled.
+export function openOnDisplay(tile: Tile, move: (w: Window, restore: () => void) => void) {
+    createOpener()(tile);
+    const opening = pending.get(tile.key);
+    if (!opening) return;
+    const choice: DisplayOpening = { opening };
+    displayOpenings.set(tile.key, choice);
+    function finish(ready?: Tile[]) {
+        if (displayOpenings.get(tile.key) !== choice) return;
+        displayOpenings.delete(tile.key);
+        const entry = tracked.get(tile.key);
+        if (entry && ready?.length && !moves.has(entry.w)) {
+            move(entry.w, () => {
+                choice.rejected = true;
+                choice.restore?.();
+            });
+        }
+        if (entry) queueTile();
+    }
+    afterFirstMeasurement([tile], finish, finish, true);
+}
+
 // Discord can expose a popout before tracking starts. Guard each window
 // from its arrival, so a late member can join but a drag cancels the grid.
-export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[], partial: boolean) => void, cancelled?: () => void) {
+export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[], partial: boolean) => void, cancelled?: () => void, openingMove = false) {
     const session = generation, serial = tilingSerial;
     const members = new Map(tiles.map(tile => [tile, pending.get(tile.key)]));
     const observed = new Map<Tile, { w: Window; unchanged: () => boolean; }>();
     // Allow the full opening timeout. Don't spend the first
     // measurement timeout while a member of the group is still opening.
-    const openDeadline = Date.now() + openingTimeout;
+    const openDeadline = Date.now() + (openingMove ? lookupTimeout : openingTimeout);
     function check(remaining: number) {
-        if (!enabled || generation !== session || serial !== tilingSerial) return cancelled?.();
+        // Auto-tile reschedules itself on arrival. It must not cancel an
+        // explicit destination unless the new layout includes this window.
+        if (!enabled || generation !== session || (!openingMove && serial !== tilingSerial)) return cancelled?.();
         let opening = false;
         const ready: Tile[] = [];
         for (const [tile, request] of members) {
@@ -555,6 +610,13 @@ export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[], pa
                 continue;
             }
             const w = getWindow(tile);
+            if (openingMove && request) {
+                if (request.arrival && w && (w !== request.arrival.w || liveDocument(w) !== request.arrival.doc)) return cancelled?.();
+                if (pending.get(tile.key) === request && failures.has("getWindow") && Date.now() < openDeadline) {
+                    opening = true;
+                    continue;
+                }
+            }
             if (current && (current.w !== w || !current.unchanged())) return cancelled?.();
             if (!w) {
                 if (pending.has(tile.key)) opening = true;
@@ -567,7 +629,7 @@ export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[], pa
                     && placements.get(w) === placement && moves.get(w) === move });
             }
             const entry = tracked.get(tile.key);
-            if (!desktop()?.split || (entry?.w === w && entry.doc === liveDocument(w))) ready.push(tile);
+            if ((!openingMove && !desktop()?.split) || (entry?.w === w && entry.doc === liveDocument(w))) ready.push(tile);
         }
         if (opening && Date.now() < openDeadline) later(() => check(remaining), 100);
         else if (remaining && (ready.length < observed.size || awaitingFirstMeasurement())) later(() => check(remaining - 1), 100);
@@ -621,11 +683,12 @@ export function initialGrid(tiles: Tile[]) {
 export function queueTile() {
     if (!settings.store.autoTile || focusView) return;
     scheduleGrid(() => {
-        if (settings.store.autoTile && !focusView) tileWindows(watched(), true);
+        if (settings.store.autoTile && !focusView) tileWindows(watched().filter(t => !displayOpenings.has(t.key)), true);
     });
 }
 
-export function cancelTiling() {
+export function cancelTiling(claimed?: Iterable<Tile>) {
+    if (claimed) for (const tile of claimed) displayOpenings.delete(tile.key);
     tilingSerial++;
     cancelLater(layoutTimer);
     layoutTimer = undefined;

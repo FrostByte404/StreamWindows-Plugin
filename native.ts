@@ -3,7 +3,7 @@
 // code or a free-standing BrowserWindow ID from the renderer.
 import { BrowserWindow, type IpcMainInvokeEvent, screen, type WebContents } from "electron";
 
-import { type Area, grid, maxGridCount, type Split, template, valid } from "./layout";
+import { type Area, type CameraCorner, cameraCorners, grid, maxGridCount, type Split, template, valid } from "./layout";
 import type { DesktopWindow } from "./windowState";
 
 const prefix = "DISCORD_CALL_TILE_POPOUT_";
@@ -70,7 +70,11 @@ function observe(parent: WebContents) {
         parent.removeListener("did-create-window", remember);
         unwatch();
         for (const move of pendingMoves.values()) if (move.parent === parent) move.cancel();
-        for (const win of BrowserWindow.getAllWindows()) if (edges.get(win)?.parent === parent) releaseEdge(win);
+        for (const [win, pin] of pendingLevels) if (pin.parent === parent) cancelLevel(win);
+        for (const win of BrowserWindow.getAllWindows()) {
+            if (edges.get(win)?.parent === parent) releaseEdge(win);
+            if (savedBounds.get(win)?.parent === parent) savedBounds.delete(win);
+        }
     };
     const unwatch = onRendererEnd(parent, stop);
     observed.set(parent, stop);
@@ -128,10 +132,10 @@ export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]
             return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
         });
         if (covers && !main.isAlwaysOnTop()) {
-            main.setAlwaysOnTop(true);
-            raised = true;
+            setTopmost(main, true);
+            raised = !main.isDestroyed() && main.isAlwaysOnTop();
         } else if (!covers && raised) {
-            main.setAlwaysOnTop(false);
+            setTopmost(main, false);
             raised = false;
         }
     };
@@ -153,7 +157,7 @@ export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]
         managers.delete(parent);
         unwatchMain();
         unwatchParent();
-        if (raised && !main.isDestroyed()) main.setAlwaysOnTop(false);
+        if (raised && !main.isDestroyed()) setTopmost(main, false);
     }
     if (main.isMinimized()) main.restore();
     main.show();
@@ -192,6 +196,8 @@ export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]
 type CameraSnap = {
     streams: Map<BrowserWindow, string>;
     stream?: BrowserWindow;
+    layout?: CameraCorner;
+    dock(stream: BrowserWindow, streamKey: string, corner: CameraCorner): boolean;
     gesture?: "move" | "resize";
     lift?: () => void;
     borrowed?: boolean;
@@ -229,10 +235,13 @@ function available(win: BrowserWindow) {
 }
 
 function setTopmost(win: BrowserWindow, value: boolean, retry = true) {
-    if (win.isAlwaysOnTop() === value) return;
-    win.setAlwaysOnTop(value);
-    // Retry a dropped request once, including the return of a temporary pin.
-    if (retry && !win.isDestroyed() && win.isAlwaysOnTop() !== value) win.setAlwaysOnTop(value);
+    if (!value && !win.isAlwaysOnTop()) return;
+    // Electron reapplies its default behind-taskbar placement on activation.
+    // That can silently drop a pin after a successful readback. Set the level
+    // even when Discord already set the flag, and verify the result once.
+    const apply = () => value ? win.setAlwaysOnTop(true, "pop-up-menu") : win.setAlwaysOnTop(false);
+    apply();
+    if (retry && !win.isDestroyed() && win.isAlwaysOnTop() !== value) apply();
 }
 
 let detachment = 0;
@@ -283,7 +292,10 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
         const source = camera.getBounds();
         const closest = nearestCorner(source, state.streams, current);
         if (!closest) return;
-        const { stream, streamKey, right, bottom } = closest;
+        attach(closest.stream, closest.streamKey, closest.right, closest.bottom);
+    }
+    function attach(stream: BrowserWindow, streamKey: string, right: boolean, bottom: boolean) {
+        const source = camera.getBounds();
         let placing = false;
         let expected = source;
         const moved = () => {
@@ -348,14 +360,28 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
                     const a = stream.getContentBounds(), b = camera.getContentBounds();
                     // Matching side insets give a second reading independent
                     // of the inflated outer width. Never chase a frame change.
-                    const sameSides = a.x - rect.x === b.x - expected.x;
-                    const dx = !right ? 0 : sameSides ? b.x + b.width - a.x - a.width
-                        : expected.x + expected.width - rect.x - rect.width;
+                    const inset = a.x - rect.x;
+                    const sameSides = inset === b.x - expected.x;
+                    const outer = expected.x + expected.width - rect.x - rect.width;
+                    const dx = !right ? 0 : sameSides ? b.x + b.width - a.x - a.width : outer;
                     const dy = !bottom ? 0 : Math.min(expected.y + expected.height - rect.y - rect.height,
                         Math.max(0, b.y + b.height - a.y - a.height));
-                    if ((dx || dy) && Math.abs(dx) <= 2 && Math.abs(dy) <= 2) {
-                        camera.setBounds({ x: x - dx, y: y - dy, width, height });
-                        expected = camera.getBounds();
+                    // A two-DIP content error can round to three on the outer frame.
+                    const roundedFrame = sameSides && Math.abs(dx) === 2 && Math.abs(outer - dx) === 1;
+                    if ((!dx && !dy) || Math.abs(dx) > 3 || Math.abs(dy) > 2 || (right && Math.abs(outer) > 2 && !roundedFrame)) return;
+                    // Keep corrections within two DIP even if the rounded
+                    // content and exterior disagree by an extra pixel.
+                    const left = x - Math.max(-2, Math.min(2, dx));
+                    camera.setBounds({ x: left, y: y - dy, width, height });
+                    expected = camera.getBounds();
+                    // At 125% a one-DIP step can widen the window by one DIP,
+                    // leaving its content edge exactly where it was.
+                    if (sameSides && dx === 1 && expected.x === left) {
+                        const after = camera.getContentBounds();
+                        if (after.x - left === inset && after.x + after.width === b.x + b.width) {
+                            camera.setBounds({ x: left - 1, y: y - dy, width, height });
+                            expected = camera.getBounds();
+                        }
                     }
                 }
             } catch { unlink(); }
@@ -368,6 +394,7 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
         function unlink(transfer = false) {
             release = undefined;
             state.stream = undefined;
+            state.layout = undefined;
             // A share can shrink between two snapshots. The last bounds we
             // applied distinguish a drag away from a manual camera resize.
             state.detachment = ++detachment;
@@ -391,10 +418,19 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
             "always-on-top-changed": cameraPinChanged, restore: restored, "leave-full-screen": restored,
             move: moved, resize: moved
         });
-        restored();
+        // A layout has already verified both cells, including frame corrections.
+        if (state.layout) lift();
+        else restored();
     }
     const state: CameraSnap = {
         streams,
+        dock(stream, streamKey, corner) {
+            if (state.gesture) return false;
+            release?.();
+            state.layout = corner;
+            attach(stream, streamKey, corner.endsWith("right"), corner.startsWith("Bottom"));
+            return state.stream === stream;
+        },
         settlePin,
         dispose() {
             release?.();
@@ -408,29 +444,34 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
     return state;
 }
 
+function cameraGroup(parent: WebContents) {
+    const existing = cameraSnaps.get(parent);
+    if (existing) return existing.cameras;
+    const cameras = new Map<BrowserWindow, CameraSnap>();
+    const stop = () => {
+        unwatch();
+        cameras.forEach(item => item.dispose());
+        cameraSnaps.delete(parent);
+    };
+    const unwatch = onRendererEnd(parent, stop);
+    cameraSnaps.set(parent, { cameras, stop });
+    return cameras;
+}
+
 function syncCameraSnaps(parent: WebContents, windows: Map<string, BrowserWindow | null>, cameras: string[]) {
-    if (!Array.isArray(cameras) || !cameras.length || cameras.some(k => typeof k !== "string" || !k.startsWith(prefix)))
+    if (!Array.isArray(cameras) || cameras.some(k => typeof k !== "string" || !k.startsWith(prefix)))
         return stopCameraSnaps(parent);
     const keys = new Set(cameras);
+    const active = cameraSnaps.get(parent)?.cameras;
+    if (!keys.size && !active) return;
     const streams = new Map<BrowserWindow, string>(), webcams = new Map<BrowserWindow, string>();
     for (const [key, win] of windows) {
         if (!win) continue;
-        if (keys.has(key)) webcams.set(win, key);
+        if (keys.has(key) || active?.get(win)?.layout) webcams.set(win, key);
         else streams.set(win, key);
     }
     if (!streams.size || !webcams.size) return stopCameraSnaps(parent);
-    let snaps = cameraSnaps.get(parent)?.cameras;
-    if (!snaps) {
-        const active = new Map<BrowserWindow, CameraSnap>();
-        const stop = () => {
-            unwatch();
-            active.forEach(item => item.dispose());
-            cameraSnaps.delete(parent);
-        };
-        const unwatch = onRendererEnd(parent, stop);
-        cameraSnaps.set(parent, { cameras: active, stop });
-        snaps = active;
-    }
+    const snaps = cameraGroup(parent);
     for (const [cam, item] of snaps) if (!webcams.has(cam)) {
         item.dispose();
         snaps.delete(cam);
@@ -438,13 +479,34 @@ function syncCameraSnaps(parent: WebContents, windows: Map<string, BrowserWindow
     for (const [cam, key] of webcams) {
         const existing = snaps.get(cam);
         if (existing && (!existing.stream || streams.has(existing.stream))) {
-            existing.streams = streams;
+            existing.streams = keys.has(key) ? streams : new Map();
             existing.settlePin();
             continue;
         }
         existing?.dispose();
-        snaps.set(cam, watchCamera(parent, key, cam, streams));
+        if (keys.has(key)) snaps.set(cam, watchCamera(parent, key, cam, streams));
+        else snaps.delete(cam);
     }
+}
+
+// Unlike a drag, an explicit layout can follow a share with Snap to edges off.
+// Validate both windows again after the asynchronous placement checks.
+export function dockCamera(event: IpcMainInvokeEvent, key: string, id: number, streamKey: string, streamId: number, corner: CameraCorner) {
+    if (key === streamKey || !cameraCorners.includes(corner)) return false;
+    const camera = target(event, key, id), stream = target(event, streamKey, streamId);
+    if (!available(camera) || !available(stream) || camera.isMaximized() || camera.getParentWindow() || !camera.isAlwaysOnTop()) return false;
+    const snaps = cameraGroup(event.sender);
+    if (snaps.has(stream) || [...snaps.values()].some(s => s.stream === camera)) return false;
+    let state = snaps.get(camera);
+    if (!state) {
+        state = watchCamera(event.sender, key, camera, new Map());
+        snaps.set(camera, state);
+    }
+    return state.dock(stream, streamKey, corner);
+}
+
+function windowArea(rect: Electron.Rectangle, border: number) {
+    return { left: rect.x - border, top: rect.y, width: rect.width + 2 * border, height: rect.height + border };
 }
 
 export function snapshot(event: IpcMainInvokeEvent, keys: string[], cameras: string[] = []) {
@@ -452,6 +514,10 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[], cameras: str
     const parent = parentOf(event);
     observe(parent);
     const matches = keys.length ? match(parent, keys) : new Map<string, BrowserWindow | null>();
+    // With edge snapping off, a drag can retire the last layout watcher.
+    // Keep its final resize baseline for this snapshot, without keeping listeners.
+    const active = cameraSnaps.get(parent)?.cameras;
+    const retiring = !cameras?.length && active?.size ? new Map(active) : undefined;
     syncCameraSnaps(parent, matches, cameras);
     for (const [key, win] of matches) {
         if (!win) continue;
@@ -466,20 +532,20 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[], cameras: str
         if (edge && !full && !minimized && (!framed || Math.abs(edge.width - rect.width) > 1 || Math.abs(edge.height - rect.height) > 1))
             releaseEdge(win);
         const border = framed ? origin.border : 0;
-        const snap = cameraSnaps.get(parent)?.cameras.get(win);
+        const snap = cameraSnaps.get(parent)?.cameras.get(win) ?? retiring?.get(win);
         windows.push({
             key, id: win.id, ...(supportsStreamWindowSplit && { supportsStreamWindowSplit }),
             ...(border && { splitBorder: border }), full, pinned: !snap?.borrowed && win.isAlwaysOnTop(), minimized,
             // Suppress automatic aspect correction until a native resize ends.
             // During a move the grip still needs to see a manual drag.
-            ...(snap?.stream && snap.gesture !== "move" ? { attached: true } : snap?.detachedFrom && { detachedFrom: snap.detachedFrom, detachment: snap.detachment }),
+            ...(snap?.stream && !snap.stream.isDestroyed() && snap.gesture !== "move" ? { attached: true, ...(snap.layout && { overlay: snap.layout, overlayHost: snap.stream.id }) } : snap?.detachedFrom && { detachedFrom: snap.detachedFrom, detachment: snap.detachment }),
             display: screen.getDisplayMatching(rect).id,
-            area: { left: rect.x - border, top: rect.y, width: rect.width + 2 * border, height: rect.height + border }
+            area: windowArea(rect, border)
         });
     }
     managers.get(parent)?.update(matches);
     return {
-        build: "SW_NATIVE_1212_RELEASE",
+        build: "SW_NATIVE_130_RELEASE",
         displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
             id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),
@@ -498,6 +564,21 @@ function liftCameras(parent: WebContents, stream: BrowserWindow) {
         if (item.stream === stream) item.lift?.();
 }
 
+// Reapplying Windows' topmost level can raise a share without a flag
+// change, so both the initial and delayed writes need the same ordering.
+function restack(parent: WebContents, win: BrowserWindow) {
+    liftCameras(parent, win);
+    cameraSnaps.get(parent)?.cameras.get(win)?.lift?.();
+    managers.get(parent)?.raise();
+}
+
+const pendingLevels = new Map<BrowserWindow, { parent: WebContents; timer: ReturnType<typeof setTimeout>; }>();
+function cancelLevel(win: BrowserWindow) {
+    const pending = pendingLevels.get(win);
+    if (pending) clearTimeout(pending.timer);
+    pendingLevels.delete(win);
+}
+
 export function pin(event: IpcMainInvokeEvent, key: string, id: number, value: boolean) {
     const win = target(event, key, id);
     if (typeof value !== "boolean") throw Error("Invalid pin state.");
@@ -505,15 +586,27 @@ export function pin(event: IpcMainInvokeEvent, key: string, id: number, value: b
     const snap = cameraSnaps.get(parent)?.cameras.get(win);
     if (snap) snap.borrowed = false;
     // An attached camera may immediately borrow the pin after a manual unpin.
-    const retry = (value || !snap?.stream) && available(win) && win.isVisible();
+    const retry = available(win) && (value || (!snap?.stream && win.isVisible()));
+    cancelLevel(win);
+    const late = value && !win.isAlwaysOnTop();
     setTopmost(win, value, retry);
+    // If Discord missed the confirmation, its delayed write can reset the
+    // level without changing the boolean. Settle once, never revive an unpin.
+    if (late && observed.has(parent) && !win.isDestroyed() && win.isAlwaysOnTop()) {
+        const timer = setTimeout(() => {
+            pendingLevels.delete(win);
+            try {
+                if (available(win) && win.isAlwaysOnTop() && match(parent, [key]).get(key) === win) {
+                    setTopmost(win, true, false);
+                    restack(parent, win);
+                }
+            } catch { /* The popout or its renderer has already closed. */ }
+        }, 350);
+        pendingLevels.set(win, { parent, timer });
+    }
     // On Windows, moveTop() can also show a hidden window.
     if (value && win.isVisible() && !win.isMinimized()) win.moveTop();
-    // Discord can change the flag before our confirmation. Keep borrowers
-    // in sync even when the confirmation itself fires no change event.
-    liftCameras(parent, win);
-    snap?.lift?.();
-    managers.get(parent)?.raise();
+    restack(parent, win);
     return !snap?.borrowed && win.isAlwaysOnTop();
 }
 
@@ -637,6 +730,50 @@ function placeOnDisplay(win: BrowserWindow, destination: Electron.Display, bound
     }
 }
 
+// Apply can follow a resize before Chromium has observed the new frame.
+// Save one native rectangle per popout. Undo can only replay that rectangle.
+let nextUndo = 0;
+const savedBounds = new WeakMap<BrowserWindow, {
+    parent: WebContents; key: string; token: number; rect: Electron.Rectangle;
+    display: number; scale: number; workArea: Electron.Rectangle; border: number; tiled: boolean;
+}>();
+
+export function rememberBounds(event: IpcMainInvokeEvent, key: string, id: number) {
+    const win = target(event, key, id);
+    if (!observed.has(event.sender) || !available(win)) return;
+    const rect = win.getBounds(), display = screen.getDisplayMatching(rect);
+    const origin = splitOrigins.get(win);
+    const border = origin && origin.x === rect.x && origin.y === rect.y ? origin.border : 0;
+    const edge = edges.get(win);
+    const tiled = edge?.width === rect.width && edge.height === rect.height;
+    const token = ++nextUndo;
+    savedBounds.set(win, {
+        parent: event.sender, key, token, rect: { ...rect }, border, tiled,
+        display: display.id, scale: display.scaleFactor, workArea: { ...display.workArea }
+    });
+    return { token, display: display.id, area: windowArea(rect, border), raw: border ? windowArea(rect, 0) : undefined };
+}
+
+export function restoreBounds(event: IpcMainInvokeEvent, key: string, id: number, display: number, token: number) {
+    const win = target(event, key, id), saved = savedBounds.get(win);
+    const destination = screen.getAllDisplays().find(d => d.id === display);
+    if (!saved || saved.parent !== event.sender || saved.key !== key || saved.token !== token || !available(win) ||
+        !destination || saved.display !== display || saved.scale !== destination.scaleFactor ||
+        !sameBounds(saved.workArea, destination.workArea)) return false;
+    savedBounds.delete(win);
+    const { rect, border, tiled } = saved;
+    if (!placeOnDisplay(win, destination, rect)) return false;
+    recordFrame(event.sender, win, rect, border, tiled);
+    return true;
+}
+
+function recordFrame(parent: WebContents, win: BrowserWindow, rect: Electron.Rectangle, border: number, tiled: boolean) {
+    if (border) splitOrigins.set(win, { x: rect.x, y: rect.y, border });
+    else splitOrigins.delete(win);
+    if (tiled) tileEdge(parent, win, rect.width, rect.height);
+    else releaseEdge(win);
+}
+
 // Chromium can forward invisible margins between resizeTo and moveTo.
 // Recompute the cell on the selected display and commit position and size together.
 export function split(event: IpcMainInvokeEvent, key: string, id: number, display: number, cell: Split, resizeFrame = true) {
@@ -657,13 +794,7 @@ export function split(event: IpcMainInvokeEvent, key: string, id: number, displa
         bounds = frame(border);
         return bounds;
     })) return false;
-    if (border) {
-        splitOrigins.set(win, { x: bounds.x, y: bounds.y, border });
-        tileEdge(event.sender, win, bounds.width, bounds.height);
-    } else {
-        releaseEdge(win);
-        splitOrigins.delete(win);
-    }
+    recordFrame(event.sender, win, bounds, border, !!border);
     return true;
 }
 
@@ -706,7 +837,7 @@ export async function move(event: IpcMainInvokeEvent, key: string, id: number, d
     if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return false;
     const actual = win.getBounds();
     // Only undo a late old-scale echo, never a different position or size.
-    if (zoom > 1 && sameBounds(applied, before) && !matchesBounds(actual, requested) &&
+    if (zoom !== 1 && sameBounds(applied, before) && !matchesBounds(actual, requested) &&
         matchesBounds(actual, requested, zoom) && canRestore()) {
         if (placeOnDisplay(win, source, before)) return verifyReturn();
         return null;

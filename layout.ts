@@ -81,6 +81,9 @@ export function correctedSize(a: Area, old: Area, ratio: number, chrome: number,
 }
 
 
+export const cameraCorners = ["Top left", "Top right", "Bottom left", "Bottom right"] as const;
+export type CameraCorner = typeof cameraCorners[number];
+
 const designs: Record<string, number[][]> = {
     "Side by side": [[0, 0, .5, 1], [.5, 0, 1, 1]],
     "Vertical stack": [[0, 0, 1, .5], [0, .5, 1, 1]],
@@ -89,6 +92,13 @@ const designs: Record<string, number[][]> = {
     "Ultrawide": [[.25, 0, .75, 1], [0, 0, .25, 1], [.75, 0, 1, 1]],
     "Single": [[0, 0, 1, 1]]
 };
+
+// The desktop helper reconstructs these cells from the display ID and corner.
+for (const corner of cameraCorners) {
+    const x = corner.endsWith("right") ? .75 : 0;
+    const y = corner.startsWith("Bottom") ? .75 : 0;
+    designs[corner] = [designs.Single[0], [x, y, x + .25, y + .25]];
+}
 
 // Use shared boundaries so odd pixel counts never leave seams.
 export function template(screen: Area, name: string): Area[] {
@@ -106,8 +116,10 @@ export type GridCell = { count: number; index: number; };
 export type Split = "left" | "right" | GridCell | { template: string; index: number; };
 export const maxGridCount = 50;
 
-export function templateSplit(screen: Area, cell: Area): Split | undefined {
+export function templateSplit(screen: Area, cell: Area, cameraLayouts = true): Split | undefined {
     for (const name of Object.keys(designs)) {
+        // A renderer reload can leave an older helper running until Discord exits.
+        if (!cameraLayouts && cameraCorners.some(corner => corner === name)) continue;
         const index = template(screen, name).findIndex(a => sameArea(a, cell));
         if (index < 0) continue;
         if (name === "Side by side") return index === 0 ? "left" : "right";

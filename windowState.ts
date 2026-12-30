@@ -2,7 +2,7 @@
 
 import { ChannelRTCStore, FluxDispatcher, PopoutActions, PopoutWindowStore } from "@webpack/common";
 
-import { type Area, sameArea, type Slot, type Split, type Tile } from "./layout";
+import { type Area, type CameraCorner, sameArea, type Slot, type Split, type Tile } from "./layout";
 import { fault } from "./runtime";
 
 export const bar = '[data-popout-root] :is([class^="popout_"],[class*=" popout_"]) > :is([class^="titleBar_"],[class*=" titleBar_"])';
@@ -43,7 +43,8 @@ export function rendererBounds(w: Window): Area {
 }
 // Chromium can include invisible frame margins or freeze coordinates while
 // covered. Use Electron's rectangle until the renderer observes another move.
-export const nativeWindows = new WeakMap<Window, DesktopWindow & { observed: Area; screen?: Area; }>();
+export type WindowMeasurement = DesktopWindow & { observed: Area; screen?: Area; };
+export const nativeWindows = new WeakMap<Window, WindowMeasurement>();
 function measurement(w: Window, raw: Area) {
     const state = nativeWindows.get(w);
     if (state?.area && (sameArea(raw, state.observed) || liveDocument(w)?.hidden)) return state;
@@ -85,14 +86,17 @@ export function workArea(s: Screen): Area {
 // Keep IDs in memory only. Portable layouts contain rectangles, never IDs.
 export type DesktopWindow = {
     key: string; id: number; full: boolean; pinned?: boolean;
-    supportsStreamWindowSplit?: boolean; splitBorder?: number; minimized?: boolean; area?: Area; display?: number; attached?: boolean; detachedFrom?: Area; detachment?: number;
+    supportsStreamWindowSplit?: boolean; splitBorder?: number; minimized?: boolean; area?: Area; display?: number; attached?: boolean; overlay?: CameraCorner; overlayHost?: number; detachedFrom?: Area; detachment?: number;
 };
 type Desktop = {
     snapshot(keys: string[], cameras?: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
     // A rollback or manual gesture returns null. Only an ordinary miss can use moveTo.
     move(key: string, id: number, display: number): Promise<boolean | null>;
     split?(key: string, id: number, display: number, cell: Split, resizeFrame?: boolean): Promise<boolean>;
+    rememberBounds?(key: string, id: number): Promise<{ token: number; display: number; area: Area; raw?: Area; } | undefined>;
+    restoreBounds?(key: string, id: number, display: number, token: number): Promise<boolean>;
     pin?(key: string, id: number, value: boolean): Promise<boolean>;
+    dockCamera?(key: string, id: number, streamKey: string, streamId: number, corner: CameraCorner): Promise<boolean>;
     fullscreen(key: string, id: number, full: boolean): Promise<boolean | { full: boolean; changed: boolean; }>;
     manager?(open: boolean, keys: string[]): Promise<void>;
     detach?(): Promise<void>;
@@ -185,7 +189,13 @@ export function requestPin(t: Tile, value: boolean) {
 }
 
 // Completion belongs to this particular Apply, never to a persisted slot.
-export type LayoutRequest = { current(): boolean; recheck(): void; complete(placed: boolean): void; };
+export type LayoutRequest = {
+    automaticPin?(tile: Tile): boolean;
+    placed?(tile: Tile, w: Window): void;
+    current(): boolean;
+    recheck(): void;
+    complete(placed: boolean): void;
+};
 export const planned = new Map<string, { slot: Slot; request?: LayoutRequest; waiting?: Window; mounted?: Document; }>();
 export const initialized = new WeakSet<Window>();
 
