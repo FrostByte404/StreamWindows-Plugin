@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { Settings } from "@api/Settings";
 import { findByProps } from "@webpack";
 import { FluxDispatcher, MediaEngineStore } from "@webpack/common";
 
 import { trace } from "./diagnostics";
 import { type Tile } from "./layout";
-import { account, currentAccount, persist, profile } from "./profiles";
+import { account, currentAccount, maxStreamLevel, persist, profile } from "./profiles";
 import { cancelLater, enabled, feedback, invalidate, later, managerKey, notify, safely, scheduleSync } from "./runtime";
 import { watched } from "./video";
 import { tracked } from "./windowState";
@@ -17,7 +18,14 @@ type Connection = {
     getLocalVolume?(user: string): number;
     setLocalVolume?(user: string, value: number): void;
 };
-type AudioTarget = { connection: Connection; native: boolean; read(): number; set(level: number, transient?: boolean): boolean; };
+type Level = { level: number; amplitude?: number; };
+type Reading = Level & { limit: number; };
+type AudioTarget = {
+    connection: Connection;
+    native: boolean;
+    read(): Reading | undefined;
+    set(level: number, transient?: boolean, amplitude?: number): boolean;
+};
 type AudioActions = { setLocalVolume(owner: string, amplitude: number, context: "stream"): void; };
 // Discord's stream slider uses perceptual percentages, while the audio
 // settings store uses amplitude with unity at 100 and +6 dB at 200%.
@@ -25,9 +33,25 @@ function toAmplitude(percent: number) {
     const ratio = percent / 100;
     return 100 * (ratio <= 1 ? ratio ** 2.8 : 10 ** (0.3 * (ratio - 1)));
 }
+// Permit a store rounded to whole amplitude units at the 5× endpoint.
+const maxAmplitude = Math.ceil(toAmplitude(maxStreamLevel));
 function fromAmplitude(amplitude: number) {
     const ratio = amplitude / 100;
-    return Math.min(200, 100 * (ratio <= 1 ? ratio ** (1 / 2.8) : 1 + Math.log10(ratio) / 0.3));
+    const percent = 100 * (ratio <= 1 ? ratio ** (1 / 2.8) : 1 + Math.log10(ratio) / 0.3);
+    // Some clients report the ordinary slider's endpoint as a rounded 200.
+    return Math.min(amplitude <= 200 ? 200 : maxStreamLevel, percent);
+}
+function configuredLimit() {
+    if (typeof Settings === "undefined") return;
+    try {
+        const booster = Settings?.plugins?.VolumeBooster;
+        if (!booster) return;
+        if (booster.enabled !== true) return 200;
+        const { multiplier = 2 } = booster;
+        if (typeof multiplier !== "number" || !Number.isInteger(multiplier * 2)
+            || multiplier < 1 || multiplier > 5) return 200;
+        return 200 * multiplier;
+    } catch { /* Host settings can be unavailable during startup. */ }
 }
 // Some desktop stream connections expose a gain (1 = normal, 2 = max).
 // Others use percentages. Keep the unit on the connection, not the user:
@@ -41,6 +65,20 @@ let audioUnits = new WeakMap<Connection, number>();
 let unitOverrides = new WeakMap<Connection, VolumeUnits>();
 let sliderWrites = new WeakMap<Connection, SliderWrite>();
 let silent = new WeakMap<Connection, TemporaryMute>();
+let observedLimits = new WeakMap<Connection, number>();
+
+function nativeLimit(c: Connection, level: number) {
+    const configured = configuredLimit();
+    if (configured != null) {
+        observedLimits.delete(c);
+        return configured;
+    }
+    // Without plugin settings, only the stream store can establish a higher
+    // ceiling. Keep it through a drag or mute, never across connections.
+    const previous = observedLimits.get(c) ?? 200;
+    if (level > previous) observedLimits.set(c, level);
+    return Math.max(previous, level);
+}
 
 function volumeScale(c: Connection, owner: string, raw: number, store: typeof mediaStore) {
     const override = unitOverrides.get(c);
@@ -72,43 +110,49 @@ function createTarget(t: Tile, c: Connection | null | undefined): AudioTarget | 
     const amplitude = () => store!.getLocalVolume!(t.ownerId, "stream");
     const read = () => {
         const raw = c.getLocalVolume!(t.ownerId);
-        if (!Number.isFinite(raw) || raw < 0 || (!native && raw > 200)) return NaN;
+        if (!Number.isFinite(raw) || raw < 0 || (!native && raw > 200)) return;
         const value = native ? amplitude() : undefined;
-        if (native && (value == null || !Number.isFinite(value) || value < 0 || value > 200)) return NaN;
+        if (native && (value == null || !Number.isFinite(value) || value < 0 || value > maxAmplitude)) return;
+        let level = value != null ? fromAmplitude(value) : raw * volumeScale(c, t.ownerId, raw, store);
+        level = Math.round(level * 100) / 100;
+        if (!Number.isFinite(level) || level < 0 || level > maxStreamLevel) return;
+        const limit = native ? nativeLimit(c, level) : 200;
+        // A rounded endpoint can decode just above the cap (1585 → 500.01%).
+        // Keep the original amplitude for an exact mute/restore round trip.
+        if (value != null && limit > 200 && Number.isInteger(value) && value === Math.round(toAmplitude(limit)))
+            level = limit;
         const muted = silent.get(c);
         if (muted) {
             // Connection writes can be queued. Only the unchanged pre-mute
             // reading may be stale, and only until we first see our zero.
             if (muted.amplitude === value && (raw === 0 || (!muted.acknowledged && raw === muted.raw))) {
                 if (raw === 0) muted.acknowledged = true;
-                return 0;
+                return { level: 0, limit };
             }
             silent.delete(c);
         }
-        let level = value != null ? fromAmplitude(value) : raw * volumeScale(c, t.ownerId, raw, store);
-        level = Math.round(level * 100) / 100;
         const pending = sliderWrites.get(c);
         if (pending) {
-            if (level !== pending.level && pending.stale.has(level) && Date.now() < pending.until) return pending.level;
+            if (level !== pending.level && pending.level <= limit && pending.stale.has(level) && Date.now() < pending.until)
+                return { level: pending.level, limit };
             sliderWrites.delete(c);
         }
-        return level;
+        return { level, limit, amplitude: value };
     };
     return {
         connection: c,
         native,
         read,
-        set: (n, transient = false) => {
+        set: (n, transient = false, originalAmplitude) => {
             if (!Number.isFinite(n) || !live()) return false;
             try {
-                const percent = Math.min(200, Math.max(0, n));
                 if (transient) {
                     // Solo never touches Discord's persisted volume. Queue the
                     // exact inverse on the same connection even on early stop.
                     const raw = c.getLocalVolume!(t.ownerId);
                     const value = native ? amplitude() : undefined;
-                    if (!percent) {
-                        if (!Number.isFinite(raw) || raw <= 0 || (native && (value == null || !Number.isFinite(value) || value <= 0))) return false;
+                    if (!n) {
+                        if (!Number.isFinite(raw) || raw <= 0 || (native && (value == null || !Number.isFinite(value) || value <= 0 || value > maxAmplitude))) return false;
                         c.setLocalVolume!(t.ownerId, 0);
                         silent.set(c, { raw, amplitude: value, acknowledged: false });
                     } else {
@@ -120,12 +164,12 @@ function createTarget(t: Tile, c: Connection | null | undefined): AudioTarget | 
                 } else if (native) {
                     // Pair the same stream-scoped action and store. The
                     // connection getter may be capped at 2 indefinitely.
-                    actions!.setLocalVolume(t.ownerId, toAmplitude(percent), "stream");
+                    actions!.setLocalVolume(t.ownerId, originalAmplitude ?? toAmplitude(n), "stream");
                 } else {
                     const raw = c.getLocalVolume!(t.ownerId);
                     if (!Number.isFinite(raw) || raw < 0 || raw > 200) return false;
                     const scale = volumeScale(c, t.ownerId, raw, store);
-                    c.setLocalVolume!(t.ownerId, percent / scale);
+                    c.setLocalVolume!(t.ownerId, n / scale);
                     audioUnits.set(c, scale);
                 }
                 sliderWrites.delete(c);
@@ -138,9 +182,9 @@ function createTarget(t: Tile, c: Connection | null | undefined): AudioTarget | 
 let audioActions: AudioActions | undefined;
 let nextActionLookup = 0;
 
-type Channel = AudioTarget & { level: number; };
+type Channel = AudioTarget & Reading;
 type Mix = Map<string, Channel>;
-const levels = new Map<string, number>();
+let levels = new WeakMap<Connection, Level>();
 let defaultsApplied = new WeakSet<Connection>();
 // Allow a short setup delay after STREAM_WATCH without keeping an idle poll.
 const audioWait = new Map<string, number>();
@@ -214,8 +258,12 @@ function readMix(tiles: Tile[], connections = connectionIndex): Mix {
             try {
                 const target = createTarget(tile, indexed.get(tile.ownerId));
                 if (!target) continue;
-                const level = target.read();
-                if (Number.isFinite(level) && level >= 0 && level <= 200) result.set(tile.key, { ...target, level });
+                const reading = target.read();
+                if (!reading) continue;
+                // A later audible change in Discord supersedes an earlier mute.
+                // A replacement connection must never inherit the old boost.
+                if (reading.level > 0) levels.set(target.connection, reading);
+                result.set(tile.key, { ...target, ...reading });
             } catch { /* A single closing connection must not break the other sliders. */ }
         }
     } catch {
@@ -225,9 +273,12 @@ function readMix(tiles: Tile[], connections = connectionIndex): Mix {
     return result;
 }
 
-function writeLevel(channel: Channel, value: number, transient = false) {
-    if (!channel.set(value, transient)) return false;
-    channel.level = Math.min(200, Math.max(0, value));
+function writeLevel(channel: Channel, value: number, transient = false, amplitude?: number) {
+    if (!Number.isFinite(value)) return false;
+    const level = transient ? value : Math.min(channel.limit, Math.max(0, value));
+    if (!channel.set(level, transient, level === value ? amplitude : undefined)) return false;
+    channel.level = level;
+    if (!transient && level > 0) levels.set(channel.connection, { level, amplitude: level === value ? amplitude : undefined });
     return true;
 }
 
@@ -323,11 +374,14 @@ export function changeLevel(t: Tile, value?: number) {
     restoreMix(current);
     const channel = mixer.get(t.key);
     if (!channel) return feedback("Use Discord’s stream volume control for this share.");
-    const next = value ?? (channel.level > 0 ? 0 : (levels.get(t.key) ?? 100));
+    const restore = value == null && channel.level === 0 ? levels.get(channel.connection) : undefined;
+    if (restore && restore.level > channel.limit)
+        return feedback("The previous volume exceeds the current limit. Choose a level with the slider.");
+    const next = value ?? (channel.level > 0 ? 0 : (restore?.level ?? 100));
     deferredLevels.delete(t.key);
     const before = channel.level;
     const previous = sliderWrites.get(channel.connection);
-    if (!writeLevel(channel, next)) return feedback("Could not adjust this stream. Try refreshing audio.");
+    if (!writeLevel(channel, next, false, restore?.amplitude)) return feedback("Could not adjust this stream. Try refreshing audio.");
     // Ignore only the unchanged pre-drag reading, briefly. A different
     // reading, a mute, a reconnect or the deadline ends the grace period.
     if (value != null && before !== channel.level) {
@@ -336,7 +390,6 @@ export function changeLevel(t: Tile, value?: number) {
         stale.delete(channel.level);
         sliderWrites.set(channel.connection, { stale, level: channel.level, until: Date.now() + 650 });
     }
-    if (before > 0 && channel.level === 0) levels.set(t.key, before);
     defaultsApplied.add(channel.connection);
     trace("Stream level changed");
 }
@@ -352,7 +405,7 @@ export function saveLevel(t: Tile) {
 }
 export function syncAudio(tiles: Tile[], force = false) {
     waitingForAudio = false;
-    if (!profile.options.audio) return;
+    if (!profile.options.audio || account !== currentAccount()) return;
     tiles = tiles.filter(t => !t.camera);
     const live = new Set(tiles.map(t => t.key));
     const now = Date.now();
@@ -365,7 +418,6 @@ export function syncAudio(tiles: Tile[], force = false) {
             if (!restoreDetached(item.saved, connections)) feedback("A stream could not be restored. Check its volume in Discord.");
         }
     }
-    for (const key of levels.keys()) if (!live.has(key)) levels.delete(key);
     const visible = managerKey || (profile.options.floating && tracked.size);
     if (!visible && !temporary && !deferredLevels.size && !force && !tiles.some(t => profile.volumes.some(v => v.owner === t.ownerId))) {
         mixer.clear();
@@ -379,8 +431,10 @@ export function syncAudio(tiles: Tile[], force = false) {
         if (channel.connection === item.saved.connection && channel.level === 0 && !writeLevel(channel, item.saved.level, true))
             feedback("Could not restore a stream. Check its volume in Discord.");
     }
-    const changed = mixer.size !== current.size || [...current].some(([k, v]) =>
-        mixer.get(k)?.level !== v.level || mixer.get(k)?.connection !== v.connection || mixer.get(k)?.native !== v.native);
+    const changed = mixer.size !== current.size || [...current].some(([k, v]) => {
+        const old = mixer.get(k);
+        return old?.level !== v.level || old.connection !== v.connection || old.native !== v.native || old.limit !== v.limit;
+    });
     const reset = temporary && ((temporary.solo && !current.get(temporary.solo)?.level)
         || [...temporary.muted].some(([key, old]) => current.get(key)?.connection !== old.connection || current.get(key)?.level !== 0)
         || [...current].some(([key, v]) => key !== temporary?.solo && v.level > 0));
@@ -397,8 +451,7 @@ export function syncAudio(tiles: Tile[], force = false) {
         if (defaultsApplied.has(channel.connection) || temporary) continue;
         defaultsApplied.add(channel.connection);
         // Respect existing mutes. Apply preferences once on a new connection.
-        if (saved && channel.level > 0 && channel.level !== saved.level) {
-            if (saved.level === 0) levels.set(t.key, channel.level);
+        if (saved && saved.level <= channel.limit && channel.level > 0 && channel.level !== saved.level) {
             writeLevel(channel, saved.level);
         }
     }
@@ -414,7 +467,7 @@ function restoreDetached(saved: Channel, connections: typeof connectionIndex) {
         // A missing tile can outlive the connection it used to represent.
         // Restore only while the engine still reports that unique connection.
         if (!connection.streamUserId || connections().get(connection.streamUserId) !== connection) return false;
-        return saved.read() !== 0 || saved.set(saved.level, true);
+        return saved.read()?.level !== 0 || saved.set(saved.level, true);
     } catch { return false; }
 }
 
@@ -441,9 +494,10 @@ export function clearAudio() {
     unitOverrides = new WeakMap();
     sliderWrites = new WeakMap();
     silent = new WeakMap();
+    observedLimits = new WeakMap();
     audioActions = undefined;
     nextActionLookup = 0;
-    levels.clear();
+    levels = new WeakMap();
     mixer.clear();
     mediaStore = undefined;
     nextLookup = 0;
@@ -459,6 +513,12 @@ export function needsAudioPolling() {
 }
 export const volumeControls = {
     level(t: Tile) { return drag?.tile.key === t.key && drag.level != null ? drag.level : mixer.get(t.key)?.level; },
+    volumeMax(t: Tile) {
+        const channel = mixer.get(t.key);
+        // Both range inputs use whole percentage steps. Keep the exact limit
+        // for writes when Discord rounded its amplitude to an integer.
+        return channel ? Math.round(channel.limit) : 200;
+    },
     discordVolume(t: Tile) { return mixer.get(t.key)?.native; },
     volumeUnits(t: Tile) {
         const channel = mixer.get(t.key);
@@ -469,6 +529,7 @@ export const volumeControls = {
         if (!channel || temporary || (units !== "auto" && units !== "gain" && units !== "percent")) return;
         const c = channel.connection;
         audioUnits.delete(c);
+        levels.delete(c);
         sliderWrites.delete(c);
         unitOverrides.set(c, units);
         mixer = readMix(watched());

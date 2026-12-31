@@ -5,7 +5,7 @@ import "./style.css";
 import ErrorBoundary from "@components/ErrorBoundary";
 import type { RenderModalProps } from "@vencord/discord-types";
 import { React, ReactDOM, useState } from "@webpack/common";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 
 import type { Model } from "./controller";
 import type { Action, Preset } from "./profiles";
@@ -85,9 +85,14 @@ function VolumeSlider({ model, tile, level, onDragging }: StreamProps & {
         if (release.current) stop(false);
     }, [tile.key, onDragging]);
 
-    return <input type="range" min={0} max={200} value={Math.round(level)} aria-valuetext={Math.round(level) + "%"}
-        title="Stream volume · 0–200%"
-        style={onDragging ? undefined : { backgroundSize: "2px 11px, " + Math.round(level) / 2 + "% 5px, 100% 5px" }}
+    const max = model.volumeMax(tile);
+    const value = Math.round(level);
+    const current = Math.min(value, max);
+    const range = `Stream volume · 0–${max}%`;
+    const text = value > max ? `${value}% in Discord · slider limit ${max}%` : value + "%";
+    return <input type="range" min={0} max={max} value={current} aria-valuetext={text}
+        title={value > max ? text : range} data-boosted={max > 200 || value > 200 || undefined}
+        style={onDragging ? undefined : { "--sw-unity": 100 / max, "--sw-level": current / max } as CSSProperties}
         aria-label={onDragging ? "Stream volume" : "Volume for " + model.titleFor(tile.ownerId)}
         onPointerDown={e => {
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -695,7 +700,7 @@ function Card(props: CardProps) {
         t.key, owner, name, w, props.index, props.selected, area?.width, area?.height, props.display, screens, single,
         w && m.fullScreen(w), w && m.expanded(w), w && m.minimized(w), w && m.movable(w), w && m.isPinned(t, w), props.canFocus,
         props.outside, !w && m.opening(t), m.focused === t.key, hasDefault,
-        m.options.audio, level, savedLevel, m.solo === t.key, m.mixing, m.channelCount
+        m.options.audio, level, level != null && m.volumeMax(t), savedLevel, m.solo === t.key, m.mixing, m.channelCount
     ]);
 }
 
@@ -1364,7 +1369,8 @@ function AudioSettings({ model: m }: Props) {
                 <summary>Mixing and volume units</summary>
                 <p>Solo silences other shares. Changing a slider or the available shares ends a temporary mix.
                     Click the percentage to reset a share to 100%. On Streams, choose More → Save level to reuse it next time.</p>
-                <p>Auto uses Discord’s stream volume when available. Discord may remember changes.
+                <p>Auto uses Discord’s stream volume when available. With VolumeBooster, the slider follows its configured limit.
+                    Discord may remember changes.
                     Gain (0–2) and Percent (0–200) override the connection scale until reconnect.</p>
             </details>
             {!!m.profile.volumes.length && <>
@@ -1386,7 +1392,7 @@ function Support({ model: m }: Props) {
         preview.current?.scrollIntoView?.({ block: "nearest" });
     }, [report]);
     return <>
-        <Row title="StreamWindows 1.3.1" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
+        <Row title="StreamWindows 1.3.2" hint={m.updateStatus || "Check GitHub for a newer stable version."}>
             <div className="vc-sw-actions">
                 <button disabled={m.checking} onClick={() => void m.checkUpdates()}>Check for updates</button>
                 <a href={m.releasePage} target="_blank" rel="noreferrer">Releases ↗</a>
@@ -2034,6 +2040,7 @@ const controlsCSS = `
 .vc-sw-controls:is(:has(:focus-visible),[data-visible="true"]) :is(button,input) {pointer-events:auto!important;-webkit-app-region:no-drag;app-region:no-drag}
 .vc-sw-controls input {width:100px;min-width:36px;height:30px;margin:0;accent-color:#b7b3ff;cursor:pointer}
 .vc-sw-controls span {min-width:39px;text-align:right;font-variant-numeric:tabular-nums}
+.vc-sw-controls input[data-boosted] + span {min-width:48px}
 .vc-sw-controls button {display:grid;place-items:center;min-width:30px;height:32px;padding:0 9px;background:transparent;color:inherit;font:inherit;border:0;border-radius:7px;cursor:pointer}
 .vc-sw-controls .vc-sw-icon {padding:0}
 .vc-sw-controls button[aria-pressed="true"] {background:#494178;color:#dedaff}

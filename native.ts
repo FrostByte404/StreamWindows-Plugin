@@ -583,7 +583,7 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[], cameras: str
     }
     managers.get(parent)?.update(matches);
     return {
-        build: "SW_NATIVE_131_RELEASE_2",
+        build: "SW_NATIVE_132_RELEASE_2",
         displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
             id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),
@@ -713,14 +713,31 @@ export function alignStreamWindowEdges(event: IpcMainInvokeEvent, key: string, i
     if (next.left === painted.left && next.top === painted.top) return false;
     const requested = { x: next.left + border, y: next.top, width, height };
     win.setBounds(requested);
-    if (fractional) roundedMoves.set(win, { requested, actual: win.getBounds(), scale: current.scaleFactor });
+    if (fractional) recordRoundedMove(win, current, requested, win.getBounds());
     return true;
 }
 
 // Fractional DPI can add a pixel to the reported size on every round trip.
 // Reuse the requested size only while that exact arrival is still on screen.
-const roundedMoves = new WeakMap<BrowserWindow, { requested: Electron.Rectangle; actual: Electron.Rectangle; scale: number; }>();
+const roundedMoves = new WeakMap<BrowserWindow, {
+    requested: Electron.Rectangle; actual: Electron.Rectangle;
+    display: number; scale: number; workArea: Electron.Rectangle;
+}>();
 const pendingMoves = new Map<BrowserWindow, { parent: WebContents; cancel(): void; }>();
+
+function recordRoundedMove(win: BrowserWindow, display: Electron.Display, requested: Electron.Rectangle, actual: Electron.Rectangle) {
+    roundedMoves.set(win, {
+        requested: { ...requested }, actual: { ...actual },
+        display: display.id, scale: display.scaleFactor, workArea: { ...display.workArea }
+    });
+}
+
+function roundedRequest(win: BrowserWindow, display: Electron.Display, rect: Electron.Rectangle) {
+    const last = roundedMoves.get(win);
+    if (last && last.display === display.id && last.scale === display.scaleFactor &&
+        sameBounds(last.workArea, display.workArea) && sameBounds(last.actual, rect) &&
+        matchesBounds(rect, last.requested)) return last.requested;
+}
 
 function sameBounds(a: Electron.Rectangle, b: Electron.Rectangle) {
     return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
@@ -834,12 +851,13 @@ function placeOnDisplay(win: BrowserWindow, destination: Electron.Display, bound
 }
 
 // Apply can follow a resize before Chromium has observed the new frame.
-// Save one native rectangle per popout. Undo can only replay that rectangle.
+// Keep the measured rectangle for verification. Replaying its rounded size
+// would grow the popout, so also save the native write that produced it.
 let nextUndo = 0;
 const savedBounds = new WeakMap<BrowserWindow, {
     parent: WebContents; key: string; token: number; rect: Electron.Rectangle;
     display: number; scale: number; workArea: Electron.Rectangle; border: number; tiled: boolean;
-    normal?: Electron.Rectangle;
+    normal?: Electron.Rectangle; requested?: Electron.Rectangle;
 }>();
 
 export function rememberBounds(event: IpcMainInvokeEvent, key: string, id: number) {
@@ -851,9 +869,10 @@ export function rememberBounds(event: IpcMainInvokeEvent, key: string, id: numbe
     const edge = edges.get(win);
     const tiled = !!edge && !!border && edgeFits(edge, rect);
     const token = ++nextUndo;
+    const normal = win.isMaximized() ? win.getNormalBounds() : undefined;
     savedBounds.set(win, {
         parent: event.sender, key, token, rect: { ...rect }, border, tiled,
-        normal: win.isMaximized() ? win.getNormalBounds() : undefined,
+        normal, requested: normal ? undefined : roundedRequest(win, display, rect),
         display: display.id, scale: display.scaleFactor, workArea: { ...display.workArea }
     });
     return { token, display: display.id, area: windowArea(rect, border), raw: border ? windowArea(rect, 0) : undefined };
@@ -869,36 +888,60 @@ export async function restoreBounds(event: IpcMainInvokeEvent, key: string, id: 
     if (!destination) return false;
     savedBounds.delete(win);
     const { rect, border, tiled, normal } = saved;
-    const before = normal && win.getBounds();
+    const before = normal || !Number.isInteger(destination.scaleFactor) ? win.getBounds() : undefined;
     const zoom = before ? destination.scaleFactor / screen.getDisplayMatching(before).scaleFactor : 1;
-    if (!placeOnDisplay(win, destination, normal ?? rect)) return false;
-    if (normal && before) {
-        // Windows maximizes on the current display. A cross-DPI move can
-        // still be in flight when setBounds returns.
+    let requested = normal ?? saved.requested ?? rect;
+    if (!placeOnDisplay(win, destination, requested)) return false;
+    if (before) {
+        // Wait for a cross-DPI restore before maximizing or remembering
+        // the rounded arrival. A gesture or a newer placement cancels it.
         const applied = win.getBounds();
-        if (!matchesBounds(applied, normal) || screen.getDisplayMatching(applied).id !== display) {
-            if (!await waitForMove(win, event.sender) || !available(win) || win.isMaximized() ||
-                match(event.sender, [key]).get(key) !== win || !findDisplay()) return false;
-            const actual = win.getBounds();
+        if (!matchesBounds(applied, requested) || screen.getDisplayMatching(applied).id !== display) {
+            // A normal window may stay at its old bounds beyond the first
+            // poll. Keep the renderer's roughly one-second arrival budget.
+            let waits = normal ? 1 : 6;
+            let actual: Electron.Rectangle;
+            do {
+                if (!await waitForMove(win, event.sender) || !available(win) || win.isMaximized() ||
+                    match(event.sender, [key]).get(key) !== win || !findDisplay()) return false;
+                actual = win.getBounds();
+            } while (--waits && sameBounds(applied, before) && sameBounds(actual, before));
             if (screen.getDisplayMatching(actual).id !== display) return false;
             // Only correct a late arrival sized at the old DPI, once.
-            if (!matchesBounds(actual, normal)) {
-                if (zoom === 1 || !sameBounds(applied, before) || !matchesBounds(actual, normal, zoom)) return false;
-                win.setBounds(normal);
+            if (!matchesBounds(actual, requested)) {
+                if (zoom === 1 || !sameBounds(applied, before) || !matchesBounds(actual, requested, zoom)) return false;
+                win.setBounds(requested);
                 const corrected = win.getBounds();
-                if (!matchesBounds(corrected, normal) || screen.getDisplayMatching(corrected).id !== display) return false;
+                if (!matchesBounds(corrected, requested) || screen.getDisplayMatching(corrected).id !== display) return false;
+            }
+        } else if (!normal && !border && !saved.requested && zoom !== 1 &&
+            applied.x === rect.x && applied.y === rect.y && !sameBounds(applied, before)) {
+            // A manually sized window has no prior write to replay. Compensate
+            // outward rounding once, synchronously, at the saved origin only.
+            const dw = applied.width - rect.width, dh = applied.height - rect.height;
+            if (dw >= 0 && dh >= 0 && (dw || dh)) {
+                const width = rect.width - dw, height = rect.height - dh;
+                const [minWidth, minHeight] = win.getMinimumSize?.() ?? [0, 0];
+                if (width >= minWidth && height >= minHeight) {
+                    requested = { ...rect, width, height };
+                    win.setBounds(requested);
+                }
             }
         }
-        setMaximized(win, true);
+        if (normal) setMaximized(win, true);
     }
-    recordFrame(event.sender, win, rect, border, tiled);
+    recordFrame(event.sender, win, rect, border, tiled, destination, normal ? undefined : requested);
     return true;
 }
 
-function recordFrame(parent: WebContents, win: BrowserWindow, rect: Electron.Rectangle, border: number, tiled: boolean) {
+function recordFrame(parent: WebContents, win: BrowserWindow, rect: Electron.Rectangle, border: number, tiled: boolean,
+    destination: Electron.Display, requested?: Electron.Rectangle) {
     // Record the rounded arrival once. A later resize must not shift the
     // baseline, and an asynchronous move may still report the old display.
     const actual = win.getBounds();
+    if (requested && !Number.isInteger(destination.scaleFactor) && matchesBounds(actual, rect) &&
+        matchesBounds(actual, requested) && !sameBounds(actual, requested))
+        recordRoundedMove(win, destination, requested, actual);
     if (border && matchesBounds(actual, rect)) rect = actual;
     if (border) splitOrigins.set(win, { x: rect.x, y: rect.y, border });
     else splitOrigins.delete(win);
@@ -928,7 +971,7 @@ export function split(event: IpcMainInvokeEvent, key: string, id: number, displa
         bounds = frame(border);
         return bounds;
     })) return false;
-    recordFrame(event.sender, win, bounds, border, !!border);
+    recordFrame(event.sender, win, bounds, border, !!border, destination, bounds);
     return true;
 }
 
@@ -940,8 +983,7 @@ export async function move(event: IpcMainInvokeEvent, key: string, id: number, d
     const maximized = win.isMaximized();
     const before = maximized ? win.getNormalBounds() : win.getBounds();
     const source = screen.getDisplayMatching(before);
-    const previous = roundedMoves.get(win);
-    const size = previous && sameBounds(previous.actual, before) ? previous.requested : before;
+    const size = roundedRequest(win, source, before) ?? before;
     const width = Math.min(size.width, area.width), height = Math.min(size.height, area.height);
     const x = area.x + Math.round((area.width - width) / 2);
     const y = area.y + Math.round((area.height - height) / 2);
@@ -965,7 +1007,7 @@ export async function move(event: IpcMainInvokeEvent, key: string, id: number, d
     if (!placed) return false;
     const applied = win.getBounds();
     if (!Number.isInteger(destination.scaleFactor) && matchesBounds(applied, requested) && !sameBounds(applied, requested))
-        roundedMoves.set(win, { requested, actual: applied, scale: destination.scaleFactor });
+        recordRoundedMove(win, destination, requested, applied);
     const current = await waitForMove(win, event.sender);
     if (!current) return current;
     if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return false;

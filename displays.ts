@@ -289,8 +289,8 @@ export function rememberForUndo(w: Window, slot: Slot) {
         if (!saved || !screen || !valid(saved.area)) return false;
         measured = saved.raw ?? saved.area;
         slot.screen = screen;
-        slot.area = saved.area;
-        undoTokens.set(saved.area, saved.token);
+        slot.area = { ...saved.area };
+        undoTokens.set(slot.area, saved.token);
         return true;
     }, () => false);
     return {
@@ -387,6 +387,26 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
     function measure(actual: Area, remaining: number, viewport?: Viewport) {
         if (!movable(w) || (id != null && !desktopAreas?.includes(screen))) return finish(false);
         const display = windowArea(w);
+        if (fractionalUndo != null) {
+            // Never feed a rounded native restore back through Chromium's
+            // resizeTo/moveTo pair. It can add the invisible frame a second time.
+            const measured = nativeWindows.get(w);
+            if (measured?.id !== fractionalUndo || measured.area !== actual) return finish(false);
+            if (!viewport && remaining && sameArea(before, actual) && !sameArea(cell, actual))
+                return void later(() => check(remaining - 1), 150);
+            if (measured.display !== id || !sameArea(screen, display)) return finish(false);
+            if (!sameArea(cell, actual)) {
+                // Match the helper's edge rounding on arrival only. Require
+                // that exact measurement through settling and late checks.
+                const dx = actual.left - cell.left, dy = actual.top - cell.top;
+                if (viewport || Math.abs(dx) > 1 || Math.abs(dy) > 1 ||
+                    Math.abs(dx + actual.width - cell.width) > 2 || Math.abs(dy + actual.height - cell.height) > 2)
+                    return finish(false);
+                // Follow-up camera attachment checks the same Undo-only slot.
+                Object.assign(cell, actual);
+            }
+            arriving = false;
+        }
         // Windows may clamp a renderer move to the current monitor *after*
         // moveTo returns. Only retry an ignored move or that exact clamp.
         const edge = constrain({ ...actual, left: cell.left, top: cell.top }, display);
@@ -537,6 +557,8 @@ export function placeTile(w: Window, cell: Area, screen: Area, request?: LayoutR
         return true;
     }
     const undo = undoTokens.get(cell), restore = api?.restoreBounds;
+    const fractionalUndo = undo != null && restore && id != null && !Number.isInteger(displayScales.get(screen) ?? 1)
+        ? state?.id : undefined;
     if (undo != null && restore && state && id != null)
         return commitNative(state.id, () => restore(state.key, state.id, id, undo));
     const split = api?.split;

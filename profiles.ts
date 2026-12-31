@@ -14,6 +14,8 @@ export function keyLabel(value: string) {
 export type Command = "open" | "pin" | "grid" | "return" | "home";
 // Manager data is local. Keep presets scoped by signed-in account.
 export type Preset = { name: string; slots: Slot[]; };
+// Retain levels across host changes. The live mixer checks support before applying them.
+export const maxStreamLevel = 1000;
 export type Action = Exclude<Command, "pin"> | "manager" | "fullscreen";
 export const defaults: Record<Action, string> = {
     manager: "Ctrl+Alt+M", open: "Ctrl+Alt+P", grid: "Ctrl+Alt+G",
@@ -73,7 +75,7 @@ function readProfile(data: Partial<Profile>): Profile {
     }
     if (Array.isArray(data.friends)) clean.friends = data.friends.filter(s => slotOK(s) && s.owner).slice(0, 50);
     if (Array.isArray(data.volumes)) clean.volumes = data.volumes.filter(v =>
-        typeof v?.owner === "string" && v.owner && Number.isFinite(v.level) && v.level >= 0 && v.level <= 200).slice(0, 50);
+        typeof v?.owner === "string" && v.owner && Number.isFinite(v.level) && v.level >= 0 && v.level <= maxStreamLevel).slice(0, 50);
     if (typeof data.opacity === "number" && Number.isFinite(data.opacity)) clean.opacity = Math.max(40, Math.min(100, data.opacity));
     return clean;
 }

@@ -648,11 +648,12 @@
         border-radius: 3px;
     }
     & .vc-sw-sources:has(.vc-sw-level [aria-pressed="true"]) { --sw-solo-width: 66px; }
+    & .vc-sw-sources:has(.vc-sw-level input[data-boosted]) { --sw-percent-width: 48px; }
     & .vc-sw-video :is(.vc-sw-level, .vc-sw-voice) {
         flex: 1 1 250px;
         display: grid;
         align-items: center;
-        grid-template-columns: 23px minmax(0, 1fr) 40px var(--sw-solo-width, 48px);
+        grid-template-columns: 23px minmax(0, 1fr) var(--sw-percent-width, 40px) var(--sw-solo-width, 48px);
         gap: 7px;
         margin-right: 9px;
     }
@@ -665,11 +666,14 @@
         margin: 0;
         background: linear-gradient(var(--sw-muted), var(--sw-muted)),
             linear-gradient(currentColor, currentColor), linear-gradient(var(--sw-track), var(--sw-track));
-        background-position: center, left center, left center;
+        /* The 13px thumb travels between its centers at either end. The marker is 2px wide. */
+        background-position: calc(5.5px + (100% - 11px) * var(--sw-unity)) center, left center, left center;
+        background-size: 2px var(--sw-marker-height, 11px), calc(100% * var(--sw-level)) 5px, 100% 5px;
         background-repeat: no-repeat;
         color: var(--sw-fill);
         cursor: pointer;
     }
+    & .vc-sw-level input[data-boosted] { --sw-marker-height: 17px; }
     & .vc-sw-level input::-webkit-slider-thumb {
         appearance: none;
         width: 13px;

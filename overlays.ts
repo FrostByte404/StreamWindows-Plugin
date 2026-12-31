@@ -93,7 +93,7 @@ export function syncLayers(m: Model, hosts: HTMLElement[], windows: Iterable<Pop
             signature.push(borderless, compactBar, floating, m.fullScreen(popout.w), m.expanded(popout.w));
             if (floating) {
                 signature.push(m.isPinned(popout.tile, popout.w), m.profile.opacity, audio);
-                if (audio && !popout.tile.camera) signature.push(m.level(popout.tile), m.mixing);
+                if (audio && !popout.tile.camera) signature.push(m.level(popout.tile), m.volumeMax(popout.tile), m.mixing);
             }
         }
         if (sameValues(layer.signature, signature)) return;
