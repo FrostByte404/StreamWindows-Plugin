@@ -13,6 +13,7 @@ export type Popout = { tile: Tile; w: Window; doc: Document; };
 type Layer = {
     root: ReturnType<typeof createRoot>;
     observer?: MutationObserver;
+    portal?: Element;
     signature: unknown[];
     dirty: boolean;
     expected: string[];
@@ -28,7 +29,17 @@ function dropLayer(host: HTMLElement) {
     if (!layer) return;
     layers.delete(host);
     layer.observer?.disconnect();
-    try { layer.root.unmount(); } catch { /* The document may already be gone. */ }
+    // React expects to remove its own portal during unmount. If Discord
+    // detached it first, restore that parent just for the synchronous cleanup.
+    const { portal } = layer;
+    try {
+        if (portal && !portal.parentNode) host.appendChild(portal);
+        layer.root.unmount();
+    } catch { /* The document may already be gone. */ }
+    finally {
+        // A React render to null may have already surrendered this node.
+        if (portal?.parentNode === host) portal.remove();
+    }
 }
 
 export function clearLayers() {
@@ -59,8 +70,10 @@ export function syncLayers(m: Model, hosts: HTMLElement[], windows: Iterable<Pop
                 current.observer = new MutationObserver(records => {
                     for (const record of records) {
                         for (const node of Array.from(record.addedNodes)) {
-                            if ((node as Element).matches?.(".vc-sw-layer"))
+                            if ((node as Element).matches?.(".vc-sw-layer") && record.target === host) {
+                                current.portal = node as Element;
                                 current.observer?.observe(node, { childList: true });
+                            }
                         }
                         if (Array.from(record.removedNodes).some(node =>
                             node === host || (node as Element).matches?.(".vc-sw-layer") ||
@@ -135,7 +148,6 @@ export function layerCounts() {
 
 // Discord can replace the entire call layout without changing the RTC
 // participants. Follow media mounts independently of the store updates.
-const callTile = "[data-call-tile],[data-selenium-video-tile]";
 const callView = '[class*="callContainer_"],[class*="videoGrid_"],[class*="pictureInPictureVideo_"]';
 const videoFrame = '[class*="tile_"],[class*="tileSizer_"],[class*="videoWrapper_"]';
 let inlineIds = new Set<string>();
@@ -147,7 +159,8 @@ export function scanInline() {
     const hosts = new Set<HTMLElement>();
     const full = document.fullscreenElement;
     for (const media of document.querySelectorAll("video,canvas")) {
-        let host = media.closest<HTMLElement>(callTile);
+        // Discord can nest a generic call wrapper inside a participant tile.
+        let host = media.closest<HTMLElement>("[data-selenium-video-tile]") ?? media.closest<HTMLElement>("[data-call-tile]");
         if (!host) {
             // Focused views can omit the tile attributes. Keep this fallback
             // inside call UI so a chat attachment cannot gain controls.
@@ -157,7 +170,7 @@ export function scanInline() {
             if (!host || !scope.contains(host)) host = media.parentElement;
         }
         if (!host) continue;
-        const owner = host.getAttribute("data-selenium-video-tile");
+        const owner = host.getAttribute("data-selenium-video-tile") || host.getAttribute("data-call-tile");
         if (owner && !inlineIds.has(owner)) continue;
         // The browser only paints descendants of the fullscreen element.
         if (full && full !== media && full.contains(media) && !full.contains(host) && full instanceof HTMLElement)

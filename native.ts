@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Loaded by the desktop plugin IPC map. Never accept coordinates, executable
 // code or a free-standing BrowserWindow ID from the renderer.
-import { BrowserWindow, type IpcMainInvokeEvent, screen, type WebContents } from "electron";
+import { BrowserWindow, type IpcMainInvokeEvent, screen, systemPreferences, type WebContents } from "electron";
 
-import { type Area, type CameraCorner, cameraCorners, grid, maxGridCount, type Split, template, valid } from "./layout";
+import { type Area, type CameraCorner, cameraCorners, grid, maxGridCount, snapArea, type Split, template, valid } from "./layout";
 import type { DesktopWindow } from "./windowState";
 
 const prefix = "DISCORD_CALL_TILE_POPOUT_";
@@ -14,7 +14,17 @@ const children = new WeakMap<BrowserWindow, { parent: WebContents; key: string; 
 const splitOrigins = new WeakMap<BrowserWindow, { x: number; y: number; border: number; }>();
 // Windows 11 can show the desktop through two translucent resize borders,
 // even when their DWM rectangles touch. Keep video and hit regions separate.
-const edges = new WeakMap<BrowserWindow, { parent: WebContents; previous: boolean | string; width: number; height: number; }>();
+type TileEdge = { parent: WebContents; previous: boolean | string | null; width: number; height: number; };
+const edges = new WeakMap<BrowserWindow, TileEdge>();
+function edgeFits(edge: TileEdge, rect: Electron.Rectangle) {
+    return Math.abs(edge.width - rect.width) <= 1 && Math.abs(edge.height - rect.height) <= 1;
+}
+function originalAccent(color: string | boolean) {
+    // Electron 44 reports the inherited accent as RGB, even when inactive.
+    // Replaying that color explicitly would force a permanent blue outline.
+    const system = systemPreferences?.getAccentColor?.().slice(0, 6);
+    return color === true || (system && color && color.toLowerCase() === "#" + system.toLowerCase()) ? null : color;
+}
 function releaseEdge(win: BrowserWindow) {
     const edge = edges.get(win);
     if (!edge) return;
@@ -26,7 +36,8 @@ function releaseEdge(win: BrowserWindow) {
 function tileEdge(parent: WebContents, win: BrowserWindow, width: number, height: number) {
     if (!win.setAccentColor || !win.getAccentColor) return;
     try {
-        const previous = edges.get(win)?.previous ?? win.getAccentColor();
+        const edge = edges.get(win), color = win.getAccentColor();
+        const previous = edge && color === "#000000" ? edge.previous : originalAccent(color);
         win.setAccentColor("#000000");
         edges.set(win, { parent, previous, width, height });
     } catch { /* Keep verified placement if the OS lacks window accents. */ }
@@ -89,13 +100,20 @@ export function detach(event: IpcMainInvokeEvent) {
 
 // The opener also covers popouts that predate enabling the plugin.
 function ownedKey(parent: WebContents, win: BrowserWindow) {
-    if (win.isDestroyed() || parent.isDestroyed()) return;
-    const wc = win.webContents;
-    if (wc === parent || wc.isDestroyed() || wc.session !== parent.session) return;
-    const known = children.get(win);
-    if (known ? known.parent !== parent : wc.opener !== parent.mainFrame) return;
-    if (wc.mainFrame.origin !== parent.mainFrame.origin) return;
-    return known?.key ?? wc.mainFrame.name;
+    try {
+        if (win.isDestroyed() || parent.isDestroyed()) return;
+        const wc = win.webContents;
+        if (wc === parent || wc.isDestroyed() || wc.session !== parent.session) return;
+        const known = children.get(win);
+        if (known ? known.parent !== parent : wc.opener !== parent.mainFrame) return;
+        const frame = wc.mainFrame;
+        if (frame.origin !== parent.mainFrame.origin) return;
+        return known?.key ?? frame.name;
+    } catch {
+        // Electron can dispose a frame between the liveness and origin checks.
+        // A window whose ownership cannot be verified is never a target.
+        return;
+    }
 }
 
 function match(parent: WebContents, keys: string[]) {
@@ -121,10 +139,10 @@ export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]
     if (!host || host.webContents !== parent || parent.opener || host.isDestroyed()) return;
     const main = host;
     let currentKeys = keys;
-    let raised = false;
+    let raised = false, active = true;
     let activation: ReturnType<typeof setTimeout> | undefined;
     const update = (windows: Iterable<BrowserWindow | null>) => {
-        if (main.isDestroyed() || main.isMinimized()) return;
+        if (!active || main.isDestroyed() || main.isMinimized()) return;
         const a = main.getBounds();
         const covers = [...windows].some(win => {
             if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized() || !win.isAlwaysOnTop()) return false;
@@ -139,13 +157,25 @@ export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]
             raised = false;
         }
     };
+    function release() {
+        if (activation != null) clearTimeout(activation);
+        active = false;
+        if (!raised || main.isDestroyed()) return false;
+        raised = false;
+        setTopmost(main, false);
+        return true;
+    }
+    function focus() {
+        if (active || !main.isFocused()) return;
+        active = true;
+        managers.get(parent)?.raise();
+    }
     function blur() {
-        stop();
-        if (!raised) return;
+        if (!release()) return;
         // Windows can put the demoted manager above the window that just
         // gained focus. Let activation finish, then restore only its Z order.
         setTimeout(() => {
-            if (main.isDestroyed() || !observed.has(parent) || managers.has(parent)) return;
+            if (main.isDestroyed() || !observed.has(parent) || active || managers.get(parent)?.stop !== stop) return;
             const next = BrowserWindow.getFocusedWindow();
             if (!next || next === main || next.isDestroyed() || !next.isVisible() || next.isMinimized() || next.isAlwaysOnTop()) return;
             next.moveTop();
@@ -153,11 +183,10 @@ export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]
         }, 0);
     }
     function stop() {
-        if (activation != null) clearTimeout(activation);
         managers.delete(parent);
         unwatchMain();
         unwatchParent();
-        if (raised && !main.isDestroyed()) setTopmost(main, false);
+        release();
     }
     if (main.isMinimized()) main.restore();
     main.show();
@@ -168,11 +197,12 @@ export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]
             update(windows.values());
         },
         raise() {
+            if (!active) return;
             update(match(parent, currentKeys).values());
             if (!main.isDestroyed() && main.isVisible() && !main.isMinimized() && main.isFocused()) main.moveTop();
         }
     });
-    const unwatchMain = listen(main, { blur, closed: stop }, true);
+    const unwatchMain = listen(main, { focus, blur, closed: stop });
     const unwatchParent = onRendererEnd(parent, stop);
     try {
         update(match(parent, keys).values());
@@ -182,7 +212,7 @@ export function manager(event: IpcMainInvokeEvent, open: boolean, keys: string[]
         // time to settle, but never leave a denied request on top indefinitely.
         if (!main.isFocused() && managers.get(parent)?.stop === stop) {
             activation = setTimeout(() => {
-                if (main.isDestroyed() || !main.isFocused()) stop();
+                if (main.isDestroyed() || !main.isFocused()) release();
             }, 1500);
         }
     } catch (error) {
@@ -197,7 +227,7 @@ type CameraSnap = {
     streams: Map<BrowserWindow, string>;
     stream?: BrowserWindow;
     layout?: CameraCorner;
-    dock(stream: BrowserWindow, streamKey: string, corner: CameraCorner): boolean;
+    dock(stream: BrowserWindow, streamKey: string, corner: CameraCorner, align: boolean): boolean;
     gesture?: "move" | "resize";
     lift?: () => void;
     borrowed?: boolean;
@@ -262,6 +292,10 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
             // A failed return is still our pin until the next native snapshot.
             // After the final attempt expose the real flag so Unpin still works.
             state.borrowed = !final && !camera.isDestroyed() && camera.isAlwaysOnTop();
+        } catch {
+            // A closing camera can reject a level change. Leave a borrowed
+            // pin eligible for the final retry without blocking teardown.
+            if (final) state.borrowed = false;
         } finally { changingPin = false; }
     }
     function needsPin() {
@@ -294,7 +328,7 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
         if (!closest) return;
         attach(closest.stream, closest.streamKey, closest.right, closest.bottom);
     }
-    function attach(stream: BrowserWindow, streamKey: string, right: boolean, bottom: boolean) {
+    function attach(stream: BrowserWindow, streamKey: string, right: boolean, bottom: boolean, align = true) {
         const source = camera.getBounds();
         let placing = false;
         let expected = source;
@@ -418,17 +452,18 @@ function watchCamera(parent: WebContents, key: string, camera: BrowserWindow, st
             "always-on-top-changed": cameraPinChanged, restore: restored, "leave-full-screen": restored,
             move: moved, resize: moved
         });
-        // A layout has already verified both cells, including frame corrections.
-        if (state.layout) lift();
-        else restored();
+        // Apply has verified both cells. Undoing a camera-only split can
+        // rejoin a share that has moved since the camera was last attached.
+        if (align) restored();
+        else lift();
     }
     const state: CameraSnap = {
         streams,
-        dock(stream, streamKey, corner) {
+        dock(stream, streamKey, corner, align) {
             if (state.gesture) return false;
             release?.();
             state.layout = corner;
-            attach(stream, streamKey, corner.endsWith("right"), corner.startsWith("Bottom"));
+            attach(stream, streamKey, corner.endsWith("right"), corner.startsWith("Bottom"), align);
             return state.stream === stream;
         },
         settlePin,
@@ -491,10 +526,12 @@ function syncCameraSnaps(parent: WebContents, windows: Map<string, BrowserWindow
 
 // Unlike a drag, an explicit layout can follow a share with Snap to edges off.
 // Validate both windows again after the asynchronous placement checks.
-export function dockCamera(event: IpcMainInvokeEvent, key: string, id: number, streamKey: string, streamId: number, corner: CameraCorner) {
+export function dockCamera(event: IpcMainInvokeEvent, key: string, id: number, streamKey: string, streamId: number, corner: CameraCorner,
+    restore?: "pair" | "camera") {
     if (key === streamKey || !cameraCorners.includes(corner)) return false;
     const camera = target(event, key, id), stream = target(event, streamKey, streamId);
-    if (!available(camera) || !available(stream) || camera.isMaximized() || camera.getParentWindow() || !camera.isAlwaysOnTop()) return false;
+    if (!available(camera) || !available(stream) || camera.isMaximized() || camera.getParentWindow()) return false;
+    if (restore !== "pair" && restore !== "camera" && !camera.isAlwaysOnTop()) return false;
     const snaps = cameraGroup(event.sender);
     if (snaps.has(stream) || [...snaps.values()].some(s => s.stream === camera)) return false;
     let state = snaps.get(camera);
@@ -502,7 +539,7 @@ export function dockCamera(event: IpcMainInvokeEvent, key: string, id: number, s
         state = watchCamera(event.sender, key, camera, new Map());
         snaps.set(camera, state);
     }
-    return state.dock(stream, streamKey, corner);
+    return state.dock(stream, streamKey, corner, restore === "camera");
 }
 
 function windowArea(rect: Electron.Rectangle, border: number) {
@@ -512,6 +549,7 @@ function windowArea(rect: Electron.Rectangle, border: number) {
 export function snapshot(event: IpcMainInvokeEvent, keys: string[], cameras: string[] = []) {
     const windows: DesktopWindow[] = [];
     const parent = parentOf(event);
+    if (!Array.isArray(keys)) throw Error("Invalid window keys.");
     observe(parent);
     const matches = keys.length ? match(parent, keys) : new Map<string, BrowserWindow | null>();
     // With edge snapping off, a drag can retire the last layout watcher.
@@ -529,7 +567,7 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[], cameras: str
         const full = win.isFullScreen(), minimized = win.isMinimized();
         if (origin && !framed && !full && !minimized) splitOrigins.delete(win);
         const edge = edges.get(win);
-        if (edge && !full && !minimized && (!framed || Math.abs(edge.width - rect.width) > 1 || Math.abs(edge.height - rect.height) > 1))
+        if (edge && !full && !minimized && (!framed || !edgeFits(edge, rect)))
             releaseEdge(win);
         const border = framed ? origin.border : 0;
         const snap = cameraSnaps.get(parent)?.cameras.get(win) ?? retiring?.get(win);
@@ -545,7 +583,7 @@ export function snapshot(event: IpcMainInvokeEvent, keys: string[], cameras: str
     }
     managers.get(parent)?.update(matches);
     return {
-        build: "SW_NATIVE_130_RELEASE",
+        build: "SW_NATIVE_131_RELEASE_2",
         displays: screen.getAllDisplays().map(({ id, scaleFactor, workArea: a }) => ({
             id, scaleFactor, left: a.x, top: a.y, width: a.width, height: a.height
         })),
@@ -633,9 +671,55 @@ function splitBorder(win: BrowserWindow, rect: Electron.Rectangle, resizeFrame: 
         Math.abs(content.width - rect.width) <= 2 && Math.abs(content.height - rect.height) <= 2 ? 1 : 0;
 }
 
+// DWM paints outside the frameless client. Scaled Windows resize frames
+// need up to three DIP on the sides and bottom. The top is already flush.
+function snapBorder(scale: number) {
+    return scale > 1 ? 3 : 1;
+}
+
+// Renderer moveTo includes invisible margins. Even Electron setPosition
+// writes the rounded size back to the window, so preserve the request.
+export function alignStreamWindowEdges(event: IpcMainInvokeEvent, key: string, id: number, display: number,
+    peers: { key: string; frame: boolean; }[]) {
+    const win = target(event, key, id);
+    const camera = cameraSnaps.get(event.sender)?.cameras.get(win);
+    if (!available(win) || win.isMaximized() || camera?.stream || !Array.isArray(peers)) return false;
+    if (camera?.gesture) return null;
+    const rect = win.getBounds(), current = screen.getDisplayMatching(rect);
+    if (current.id !== display || splitBorder(win, rect, true) !== 1) return false;
+    const others: Area[] = [];
+    const frames = new Map(peers.map(p => [p?.key, p?.frame === true]));
+    for (const [name, peer] of match(event.sender, [...frames.keys()])) {
+        if (!peer || peer === win || !available(peer)) continue;
+        const bounds = peer.getBounds();
+        const border = splitBorder(peer, bounds, frames.get(name) === true);
+        others.push(windowArea(bounds, border === 1 ? snapBorder(screen.getDisplayMatching(bounds).scaleFactor) : border));
+    }
+    const fractional = !Number.isInteger(current.scaleFactor);
+    const last = roundedMoves.get(win);
+    const reuse = fractional && last?.scale === current.scaleFactor &&
+        Math.abs(rect.width - last.actual.width) <= 1 && Math.abs(rect.height - last.actual.height) <= 1;
+    // getBounds rounds both edges outwards. The content height is a second
+    // upper bound because there's no extra resize border along the top.
+    const width = reuse ? last.requested.width : fractional ? rect.width - 1 : rect.width;
+    const height = reuse ? last.requested.height : fractional ? Math.min(rect.height - 1, win.getContentBounds().height) : rect.height;
+    const border = snapBorder(current.scaleFactor);
+    const painted = windowArea({ ...rect, width, height }, border);
+    const work = windowArea(current.workArea, 0);
+    // The display origin and width can each round out by one DIP. The
+    // desktop origin itself is exact, including a left screen ending at 0.
+    if (fractional && work.left + work.width !== 0) work.width -= 2;
+    const next = snapArea(painted, work, others);
+    if (next.left === painted.left && next.top === painted.top) return false;
+    const requested = { x: next.left + border, y: next.top, width, height };
+    win.setBounds(requested);
+    if (fractional) roundedMoves.set(win, { requested, actual: win.getBounds(), scale: current.scaleFactor });
+    return true;
+}
+
 // Fractional DPI can add a pixel to the reported size on every round trip.
 // Reuse the requested size only while that exact arrival is still on screen.
-const roundedMoves = new WeakMap<BrowserWindow, { requested: Electron.Rectangle; actual: Electron.Rectangle; }>();
+const roundedMoves = new WeakMap<BrowserWindow, { requested: Electron.Rectangle; actual: Electron.Rectangle; scale: number; }>();
 const pendingMoves = new Map<BrowserWindow, { parent: WebContents; cancel(): void; }>();
 
 function sameBounds(a: Electron.Rectangle, b: Electron.Rectangle) {
@@ -669,6 +753,17 @@ function waitForMove(win: BrowserWindow, parent: WebContents) {
     });
 }
 
+// Windows activates a visible popout on both maximize and unmaximize.
+// Only undo that immediate focus transfer from its own open manager.
+function setMaximized(win: BrowserWindow, maximized: boolean) {
+    const host = BrowserWindow.getFocusedWindow?.();
+    const keep = host && managers.has(host.webContents) && ownedKey(host.webContents, win);
+    if (maximized) win.maximize();
+    else win.unmaximize();
+    if (keep && !host.isDestroyed() && host.isVisible() && !host.isMinimized() && BrowserWindow.getFocusedWindow() === win)
+        host.focus();
+}
+
 function placeOnDisplay(win: BrowserWindow, destination: Electron.Display, bounds: Electron.Rectangle,
     onArrival?: (actual: Electron.Rectangle) => Electron.Rectangle) {
     pendingMoves.get(win)?.cancel();
@@ -678,30 +773,38 @@ function placeOnDisplay(win: BrowserWindow, destination: Electron.Display, bound
     const sourceScale = screen.getDisplayMatching(rect).scaleFactor;
     const crossing = sourceScale !== destination.scaleFactor;
     const maximized = win.isMaximized();
-    const previous = maximized && crossing ? win.getNormalBounds() : rect;
+    const verify = crossing || !!onArrival;
+    const previous = maximized && verify ? win.getNormalBounds() : rect;
     function rollback() {
         win.setBounds(previous);
         if (onArrival) {
             // Split completes synchronously. Move verifies its return below.
             if (!sameBounds(win.getBounds(), previous)) win.setBounds(previous);
-            if (maximized) win.maximize();
+            if (maximized) setMaximized(win, true);
         }
         return null;
     }
-    const checks = crossing ? new Set<() => void>() : undefined;
+    const checks = verify ? new Set<() => void>() : undefined;
     roundedMoves.delete(win);
     if (checks) placementChecks.set(win, checks);
     try {
-        if (maximized) win.unmaximize();
+        if (maximized) setMaximized(win, false);
         win.setBounds(bounds);
-        if (!crossing) return true;
+        if (!verify) return true;
         // Windows can size the first write at the old DPI. Correct synchronously
         // on arrival so a later drag or layout always wins.
         const actual = win.getBounds();
+        if (!crossing) {
+            // Equal reported scales can hide a DPI change. Only refit a split
+            // enlarged proportionally at its requested origin on the first write.
+            // Ignore small size changes. Allow 1% skew for scaled resize margins.
+            const sx = actual.width / bounds.width, sy = actual.height / bounds.height;
+            if (sameBounds(actual, rect) || Math.min(sx, sy) < 1.05 || Math.abs(sx / sy - 1) > 0.01) return true;
+        }
         // An inflated window can still overlap more of the old display.
         // Correct at the requested origin, but leave a delayed move alone.
-        const stillOutside = screen.getDisplayMatching(actual).id !== destination.id;
-        if (stillOutside && (Math.abs(actual.x - bounds.x) > 1 || Math.abs(actual.y - bounds.y) > 1)) return true;
+        const atOrigin = Math.abs(actual.x - bounds.x) <= 1 && Math.abs(actual.y - bounds.y) <= 1;
+        if (!atOrigin && (!crossing || screen.getDisplayMatching(actual).id !== destination.id)) return true;
         const target = onArrival?.(actual) ?? bounds;
         if (target.width < minWidth || target.height < minHeight) return rollback();
         if (!sameBounds(actual, target)) win.setBounds(target);
@@ -736,6 +839,7 @@ let nextUndo = 0;
 const savedBounds = new WeakMap<BrowserWindow, {
     parent: WebContents; key: string; token: number; rect: Electron.Rectangle;
     display: number; scale: number; workArea: Electron.Rectangle; border: number; tiled: boolean;
+    normal?: Electron.Rectangle;
 }>();
 
 export function rememberBounds(event: IpcMainInvokeEvent, key: string, id: number) {
@@ -745,29 +849,57 @@ export function rememberBounds(event: IpcMainInvokeEvent, key: string, id: numbe
     const origin = splitOrigins.get(win);
     const border = origin && origin.x === rect.x && origin.y === rect.y ? origin.border : 0;
     const edge = edges.get(win);
-    const tiled = edge?.width === rect.width && edge.height === rect.height;
+    const tiled = !!edge && !!border && edgeFits(edge, rect);
     const token = ++nextUndo;
     savedBounds.set(win, {
         parent: event.sender, key, token, rect: { ...rect }, border, tiled,
+        normal: win.isMaximized() ? win.getNormalBounds() : undefined,
         display: display.id, scale: display.scaleFactor, workArea: { ...display.workArea }
     });
     return { token, display: display.id, area: windowArea(rect, border), raw: border ? windowArea(rect, 0) : undefined };
 }
 
-export function restoreBounds(event: IpcMainInvokeEvent, key: string, id: number, display: number, token: number) {
+export async function restoreBounds(event: IpcMainInvokeEvent, key: string, id: number, display: number, token: number) {
     const win = target(event, key, id), saved = savedBounds.get(win);
-    const destination = screen.getAllDisplays().find(d => d.id === display);
-    if (!saved || saved.parent !== event.sender || saved.key !== key || saved.token !== token || !available(win) ||
-        !destination || saved.display !== display || saved.scale !== destination.scaleFactor ||
-        !sameBounds(saved.workArea, destination.workArea)) return false;
+    if (!saved || saved.parent !== event.sender || saved.key !== key || saved.token !== token ||
+        saved.display !== display || !available(win)) return false;
+    const findDisplay = () => screen.getAllDisplays().find(d => d.id === display &&
+        d.scaleFactor === saved.scale && sameBounds(d.workArea, saved.workArea));
+    const destination = findDisplay();
+    if (!destination) return false;
     savedBounds.delete(win);
-    const { rect, border, tiled } = saved;
-    if (!placeOnDisplay(win, destination, rect)) return false;
+    const { rect, border, tiled, normal } = saved;
+    const before = normal && win.getBounds();
+    const zoom = before ? destination.scaleFactor / screen.getDisplayMatching(before).scaleFactor : 1;
+    if (!placeOnDisplay(win, destination, normal ?? rect)) return false;
+    if (normal && before) {
+        // Windows maximizes on the current display. A cross-DPI move can
+        // still be in flight when setBounds returns.
+        const applied = win.getBounds();
+        if (!matchesBounds(applied, normal) || screen.getDisplayMatching(applied).id !== display) {
+            if (!await waitForMove(win, event.sender) || !available(win) || win.isMaximized() ||
+                match(event.sender, [key]).get(key) !== win || !findDisplay()) return false;
+            const actual = win.getBounds();
+            if (screen.getDisplayMatching(actual).id !== display) return false;
+            // Only correct a late arrival sized at the old DPI, once.
+            if (!matchesBounds(actual, normal)) {
+                if (zoom === 1 || !sameBounds(applied, before) || !matchesBounds(actual, normal, zoom)) return false;
+                win.setBounds(normal);
+                const corrected = win.getBounds();
+                if (!matchesBounds(corrected, normal) || screen.getDisplayMatching(corrected).id !== display) return false;
+            }
+        }
+        setMaximized(win, true);
+    }
     recordFrame(event.sender, win, rect, border, tiled);
     return true;
 }
 
 function recordFrame(parent: WebContents, win: BrowserWindow, rect: Electron.Rectangle, border: number, tiled: boolean) {
+    // Record the rounded arrival once. A later resize must not shift the
+    // baseline, and an asynchronous move may still report the old display.
+    const actual = win.getBounds();
+    if (border && matchesBounds(actual, rect)) rect = actual;
     if (border) splitOrigins.set(win, { x: rect.x, y: rect.y, border });
     else splitOrigins.delete(win);
     if (tiled) tileEdge(parent, win, rect.width, rect.height);
@@ -790,7 +922,9 @@ export function split(event: IpcMainInvokeEvent, key: string, id: number, displa
     let border = splitBorder(win, rect, resizeFrame);
     let bounds = frame(border);
     if (!placeOnDisplay(win, destination, bounds, actual => {
-        border = splitBorder(win, actual, resizeFrame);
+        // A frameless resize border stays one DIP even when the first
+        // inflated bounds temporarily disagree with the client size.
+        if (border !== 1) border = splitBorder(win, actual, resizeFrame);
         bounds = frame(border);
         return bounds;
     })) return false;
@@ -823,7 +957,7 @@ export async function move(event: IpcMainInvokeEvent, key: string, id: number, d
             const returned = win.getBounds();
             if (!matchesBounds(returned, before) && matchesBounds(returned, before, 1 / zoom)) win.setBounds(before);
         }
-        if (maximized && canRestore() && matchesBounds(win.getBounds(), before)) win.maximize();
+        if (maximized && canRestore() && matchesBounds(win.getBounds(), before)) setMaximized(win, true);
         return null;
     }
     const placed = placeOnDisplay(win, destination, requested);
@@ -831,7 +965,7 @@ export async function move(event: IpcMainInvokeEvent, key: string, id: number, d
     if (!placed) return false;
     const applied = win.getBounds();
     if (!Number.isInteger(destination.scaleFactor) && matchesBounds(applied, requested) && !sameBounds(applied, requested))
-        roundedMoves.set(win, { requested, actual: applied });
+        roundedMoves.set(win, { requested, actual: applied, scale: destination.scaleFactor });
     const current = await waitForMove(win, event.sender);
     if (!current) return current;
     if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return false;

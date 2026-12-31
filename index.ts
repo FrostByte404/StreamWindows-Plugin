@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// StreamWindows 1.3.0 for Vencord and Equicord. Userplugin for the Electron Discord desktop client.
+// StreamWindows 1.3.1 for Vencord and Equicord. Userplugin for the Electron Discord desktop client.
 
 import definePlugin from "@utils/types";
 import { ApplicationStreamingStore, ChannelRTCStore, PopoutWindowStore, React, SelectedChannelStore, UserStore } from "@webpack/common";
 
 import { onChange, onKey, openManager, patch, queueAutoOpen, resume, startController, stopController } from "./controller";
 import { onPinRequest } from "./displays";
-import { settings } from "./profiles";
+import { hostSettings, settings } from "./profiles";
 import { enabled } from "./runtime";
 import { onPopoutRequest, onStreamWatch, onWindowChange } from "./windows";
 
@@ -15,7 +15,7 @@ export default definePlugin({
     description: "Open screen shares and live cameras in separate windows, pin videos or arrange windows by monitor.",
     authors: [{ name: "StreamWindows", id: 0n }],
     tags: ["Media", "Utility"],
-    settings,
+    settings: hostSettings,
     settingsAboutComponent: () => React.createElement("button", {
         type: "button", onClick: openManager,
         style: { padding: "10px 16px", borderRadius: 8, background: "#a8b2ff", color: "#161932", fontWeight: 600, cursor: "pointer" }

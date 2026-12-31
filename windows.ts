@@ -3,9 +3,9 @@
 import * as DataStore from "@api/DataStore";
 
 import { health, trace } from "./diagnostics";
-import { activeDisplayList, awaitingFirstMeasurement, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, isPinned, monitors, movable, moves, moveToDisplay, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop, setPin } from "./displays";
+import { activeDisplayList, awaitingFirstMeasurement, currentDisplay, delayedWindows, displaced, domOwned, expanded, focusView, fullScreen, isPinned, monitors, movable, moves, moveToDisplay, pendingSizes, place, placements, placeTile, positions, putSlot, restoreWindow, scanDesktop, setPin } from "./displays";
 import { attachBorderless, fullscreen, releaseFullscreen } from "./fullscreen";
-import { type Area, focusAreas, grid, sameArea, type Slot, slotOwner, type Tile, valid } from "./layout";
+import { type Area, focusAreas, grid, sameArea, type Slot, slotOwner, templateSplit, type Tile, valid } from "./layout";
 import { account, currentAccount, generation, profile, ready, settings } from "./profiles";
 import { cancelLater, enabled, failures, feedback, invalidate, later, managerKey, notify, resetPulse, safely, scheduleSync } from "./runtime";
 import { voiceChannel, watched } from "./video";
@@ -22,6 +22,40 @@ export const historySaves = new Set<() => void>();
 // The opening poll can finish before the document mounts.
 type DisplayOpening = { opening: Opening; rejected?: boolean; restore?: () => void; };
 const displayOpenings = new Map<string, DisplayOpening>();
+
+// A new Electron popout can briefly report (0, 0) or its opener's bounds.
+// Accept the transition to the OS-centered frame, never an arbitrary drag.
+function provisional(area: Area) {
+    return (area.left === 0 && area.top === 0) || sameArea(area, rendererBounds(window));
+}
+
+function unchangedOpening(w: Window, before: Area, moveOnly = false) {
+    const now = rendererBounds(w);
+    // An explicit display choice preserves the current size. A grid or
+    // history restore would overwrite a resize, so allow only frame rounding.
+    if (before.left === now.left && before.top === now.top)
+        return moveOnly || (Math.abs(before.width - now.width) <= 2 && Math.abs(before.height - now.height) <= 2);
+    if (!provisional(before)) return false;
+    const screen = windowArea(w), frame = bounds(w);
+    const centered = (height: number) => Math.abs(2 * (frame.top - screen.top) + height - screen.height) <= 1;
+    return Math.abs(2 * (frame.left - screen.left) + frame.width - screen.width) <= 1
+        && (centered(frame.height) || centered(w.innerHeight));
+}
+
+// Chromium can publish its real frame after the first native snapshot.
+// Pair it with a fresh sample before deriving the invisible resize margins.
+function refreshingFrame(w: Window, openingOnly = false) {
+    const state = nativeWindows.get(w);
+    if (!state?.supportsStreamWindowSplit || !state.area) return false;
+    // An established window may be mid-resize when Apply captures Undo.
+    // Only delay an explicit layout for a provisional opening measurement.
+    if (openingOnly && !provisional(state.observed)) return false;
+    const now = rendererBounds(w);
+    const placeholder = provisional(now) && !sameArea(now, state.area);
+    if (!placeholder && sameArea(now, state.observed)) return false;
+    void scanDesktop(true);
+    return true;
+}
 
 function watchWindow(tile: Tile, w: Window) {
     const doc = w.document;
@@ -53,14 +87,24 @@ function watchWindow(tile: Tile, w: Window) {
         } else apply();
     }
     const remember = settings.store.remember && !settings.store.autoTile && !friend;
-    let last = bounds(w), written = false;
+    let last = bounds(w), candidate: Area | undefined, written = false;
     type Layout = Record<string, Area>;
     const save = (force = false) => {
         if (!remember || !historyReady || displayOpenings.has(tile.key) || w.closed || settings.store.autoTile || !movable(w)
             || displaced.has(w) || delayedWindows.has(w) || focusView?.originals.has(w)) return;
         const area = bounds(w);
         if (!valid(area) || area.left <= -30000 || area.top <= -30000) return;
-        if ((!force || written) && sameArea(area, last)) return;
+        if ((!force || written) && sameArea(area, last)) {
+            candidate = undefined;
+            return;
+        }
+        // Save the first move immediately. During a continuous drag, skip
+        // intermediate rectangles and flush on the first stable poll or close.
+        if (!force && candidate && !sameArea(candidate, area)) {
+            candidate = area;
+            return;
+        }
+        candidate = candidate ? undefined : area;
         written = true;
         last = area;
         DataStore.update<Layout>(db, old => {
@@ -70,13 +114,25 @@ function watchWindow(tile: Tile, w: Window) {
     };
     const closing = () => save(true);
     if (remember) {
-        const original = last;
+        const original = rendererBounds(w);
+        const canRestore = () => alive && !tracked.get(tile.key)?.historyCancelled && !settings.store.autoTile;
         const restore = (layout?: Layout) => {
-            if (!alive || w.closed || fullScreen(w) || settings.store.autoTile) return;
+            if (!canRestore() || w.closed || fullScreen(w)) return;
             if (custom || !first || focusView?.originals.has(w)) return;
             const area = layout?.[tile.key];
-            if (!valid(area) || !sameArea(bounds(w), original)) return;
-            if (displaced.has(w)) return;
+            if (!valid(area) || !unchangedOpening(w, original) || displaced.has(w) || placements.has(w) || moves.has(w)) return;
+            // A saved template is a painted rectangle. Restoring it through
+            // resizeTo/moveTo would add Chromium's invisible margins twice.
+            const api = desktop();
+            const screen = api?.split && monitors().find(s => templateSplit(s, area, !!api.dockCamera));
+            if (screen) {
+                afterFirstMeasurement([tile], ready => {
+                    const destination = currentDisplay(screen);
+                    if (canRestore() && ready.length && destination && !focusView && !displaced.has(w))
+                        placeTile(w, area, destination);
+                }, undefined, "history");
+                return;
+            }
             if (activeDisplayList() && !titleVisible(area, monitors()))
                 moveToDisplay(w, workArea(window.screen));
             else place(w, area);
@@ -535,14 +591,16 @@ export function windowActions(tiles: Tile[]) {
     // A pending or temporarily missing video can still belong to this call.
     const canReturn = count ? !!account && currentAccount() === account : returnTargets([]).length > 0;
     let canTile = false;
+    let movableCount = 0;
     const focusable = new Set<Window>();
     for (const { area, windows: group } of windowGroups(windows)) {
+        movableCount += group.length;
         if (tileCells(area, group.length).length) canTile = true;
         if (focusAreas(area, group.length).length) {
             for (const w of group) focusable.add(w);
         }
     }
-    return { windows, count, outside, canOpen: outside.size < tiles.length, canReturn, canTile, focusable };
+    return { windows, count, outside, canOpen: outside.size < tiles.length, canReturn, canTile, movableCount, focusable };
 }
 
 export function tileWindows(tiles: Tile[], quiet = false) {
@@ -582,22 +640,25 @@ export function openOnDisplay(tile: Tile, move: (w: Window, restore: () => void)
         }
         if (entry) queueTile();
     }
-    afterFirstMeasurement([tile], finish, finish, true);
+    afterFirstMeasurement([tile], finish, finish, "display");
 }
 
 // Discord can expose a popout before tracking starts. Guard each window
 // from its arrival, so a late member can join but a drag cancels the grid.
-export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[], partial: boolean) => void, cancelled?: () => void, openingMove = false) {
+export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[], partial: boolean) => void,
+    cancelled?: () => void, mode: "layout" | "display" | "history" = "layout") {
+    const openingMove = mode === "display";
     const session = generation, serial = tilingSerial;
     const members = new Map(tiles.map(tile => [tile, pending.get(tile.key)]));
     const observed = new Map<Tile, { w: Window; unchanged: () => boolean; }>();
+    let frameRetries = 3;
     // Allow the full opening timeout. Don't spend the first
     // measurement timeout while a member of the group is still opening.
     const openDeadline = Date.now() + (openingMove ? lookupTimeout : openingTimeout);
     function check(remaining: number) {
-        // Auto-tile reschedules itself on arrival. It must not cancel an
-        // explicit destination unless the new layout includes this window.
-        if (!enabled || generation !== session || (!openingMove && serial !== tilingSerial)) return cancelled?.();
+        // A newer layout replaces the previous layout as a group. Explicit
+        // destinations and remembered positions belong to individual windows.
+        if (!enabled || generation !== session || (mode === "layout" && serial !== tilingSerial)) return cancelled?.();
         let opening = false;
         const ready: Tile[] = [];
         for (const [tile, request] of members) {
@@ -625,14 +686,18 @@ export function afterFirstMeasurement(tiles: Tile[], arrange: (ready: Tile[], pa
             if (!current) {
                 const doc = liveDocument(w), before = rendererBounds(w);
                 const placement = placements.get(w), move = moves.get(w);
-                observed.set(tile, { w, unchanged: () => liveDocument(w) === doc && sameArea(before, rendererBounds(w))
+                observed.set(tile, { w, unchanged: () => liveDocument(w) === doc
+                    && (mode === "layout" && !provisional(before)
+                        ? sameArea(before, rendererBounds(w)) : unchangedOpening(w, before, openingMove))
                     && placements.get(w) === placement && moves.get(w) === move });
             }
             const entry = tracked.get(tile.key);
             if ((!openingMove && !desktop()?.split) || (entry?.w === w && entry.doc === liveDocument(w))) ready.push(tile);
         }
         if (opening && Date.now() < openDeadline) later(() => check(remaining), 100);
-        else if (remaining && (ready.length < observed.size || awaitingFirstMeasurement())) later(() => check(remaining - 1), 100);
+        else if (remaining && (ready.length < observed.size || awaitingFirstMeasurement()
+            || (frameRetries-- > 0 && ready.some(tile => refreshingFrame(observed.get(tile)!.w, mode === "layout")))))
+            later(() => check(remaining - 1), 100);
         // Never move an unmounted document. A single-slot Apply must fail,
         // but a manual grid can still arrange the other ready windows.
         else if (!ready.length && cancelled) cancelled();
@@ -660,15 +725,15 @@ function scheduleGrid(arrange: () => void, mounted = () => true) {
 export function initialGrid(tiles: Tile[]) {
     const session = generation, serial = tilingSerial;
     const opened = new Map<Tile, Window>();
+    let frameRetries = 3;
     function arrange() {
         if (session !== generation || settings.store.autoTile || settings.store.remember || focusView) return;
         if (profile.options.profiles && tiles.some(t => profile.friends.some(s => s.owner === slotOwner(t)))) return;
         for (const [tile, w] of opened) {
             if (getWindow(tile) !== w || placements.has(w)) return;
-            // A first native snapshot can exclude invisible Chromium margins.
-            // Compare renderer measurements on both sides of the drag guard.
+            // Opening size corrections alone are not a manual move.
             const original = firstBounds.get(w);
-            if (original && !sameArea(original, rendererBounds(w))) return;
+            if (original && !unchangedOpening(w, original)) return;
         }
         tileWindows(tiles, true);
     }
@@ -676,8 +741,9 @@ export function initialGrid(tiles: Tile[]) {
         if (!firstBounds.has(w)) firstBounds.set(w, rendererBounds(w));
         opened.set(tile, w);
         // Apply can cancel the batch before the last window even opens.
-        if (opened.size === tiles.length && serial === tilingSerial)
-            scheduleGrid(arrange, () => tiles.every(t => tracked.get(t.key)?.w === opened.get(t)));
+        if (opened.size === tiles.length && serial === tilingSerial && !settings.store.remember)
+            scheduleGrid(arrange, () => tiles.every(t => tracked.get(t.key)?.w === opened.get(t))
+                && (frameRetries-- <= 0 || ![...opened.values()].some(w => refreshingFrame(w))));
     };
 }
 export function queueTile() {
@@ -688,7 +754,11 @@ export function queueTile() {
 }
 
 export function cancelTiling(claimed?: Iterable<Tile>) {
-    if (claimed) for (const tile of claimed) displayOpenings.delete(tile.key);
+    if (claimed) for (const tile of claimed) {
+        displayOpenings.delete(tile.key);
+        const entry = tracked.get(tile.key);
+        if (entry) entry.historyCancelled = true;
+    }
     tilingSerial++;
     cancelLater(layoutTimer);
     layoutTimer = undefined;

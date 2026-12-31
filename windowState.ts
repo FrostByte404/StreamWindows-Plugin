@@ -92,11 +92,13 @@ type Desktop = {
     snapshot(keys: string[], cameras?: string[]): Promise<{ displays: (Area & { id: number; scaleFactor?: number; })[]; windows: DesktopWindow[]; }>;
     // A rollback or manual gesture returns null. Only an ordinary miss can use moveTo.
     move(key: string, id: number, display: number): Promise<boolean | null>;
+    alignStreamWindowEdges?(key: string, id: number, display: number, peers: { key: string; frame: boolean; }[]): Promise<boolean | null>;
     split?(key: string, id: number, display: number, cell: Split, resizeFrame?: boolean): Promise<boolean>;
     rememberBounds?(key: string, id: number): Promise<{ token: number; display: number; area: Area; raw?: Area; } | undefined>;
     restoreBounds?(key: string, id: number, display: number, token: number): Promise<boolean>;
     pin?(key: string, id: number, value: boolean): Promise<boolean>;
-    dockCamera?(key: string, id: number, streamKey: string, streamId: number, corner: CameraCorner): Promise<boolean>;
+    dockCamera?(key: string, id: number, streamKey: string, streamId: number, corner: CameraCorner,
+        restore?: "pair" | "camera"): Promise<boolean>;
     fullscreen(key: string, id: number, full: boolean): Promise<boolean | { full: boolean; changed: boolean; }>;
     manager?(open: boolean, keys: string[]): Promise<void>;
     detach?(): Promise<void>;
@@ -121,7 +123,14 @@ export type Opening = {
 };
 export const pending = new Map<string, Opening>();
 
-export const tracked = new Map<string, { tile: Tile; w: Window; doc: Document; syncFullscreen: () => void; dispose: (refresh?: boolean) => void; }>();
+export const tracked = new Map<string, {
+    tile: Tile;
+    w: Window;
+    doc: Document;
+    historyCancelled?: boolean;
+    syncFullscreen: () => void;
+    dispose: (refresh?: boolean) => void;
+}>();
 
 // These actions come from Discord's own call-tile menu. Never dispatch
 // STREAM_WATCH or request a second connection to a stream.

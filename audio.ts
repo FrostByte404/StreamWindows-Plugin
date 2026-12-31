@@ -149,7 +149,10 @@ const deferredLevels = new Map<string, { saved: Channel; until: number; }>();
 export let mixer: Mix = new Map();
 export let temporary: { solo?: string; muted: Mix; } | undefined;
 let mediaStore: {
-    getMediaEngine(): any;
+    getMediaEngine(): {
+        eachConnection?(visit: (connection: Connection) => void, context: "stream"): void;
+        connections?: Map<string, Connection> | Record<string, Connection>;
+    } | undefined;
     getLocalVolume?(owner: string, context: "stream"): number;
     getSettings?(context: "stream"): { localVolumes?: Record<string, number>; };
 } | undefined;
@@ -165,7 +168,7 @@ function connectionIndex() {
     };
     if (typeof engine?.eachConnection === "function") engine.eachConnection(add, "stream");
     else if (engine?.connections instanceof Map) engine.connections.forEach(add);
-    else if (engine?.connections) (Object.values(engine.connections) as Connection[]).forEach(add);
+    else if (engine?.connections) Object.values(engine.connections).forEach(add);
     return index;
 }
 
